@@ -38,7 +38,7 @@ describe('tool list', () => {
   it('lists exactly the v1 tools with correct annotations', async () => {
     const { tools } = await client.listTools()
     expect(tools.map((t) => t.name).sort()).toEqual([...TOOL_NAMES].sort())
-    const reads = ['huntgry_status', 'huntgry_list_jobs', 'huntgry_get_job', 'huntgry_list_runs', 'huntgry_get_run', 'huntgry_queue', 'huntgry_list_reviews', 'huntgry_get_review', 'huntgry_list_applications']
+    const reads = ['huntgry_status', 'huntgry_list_jobs', 'huntgry_get_job', 'huntgry_list_runs', 'huntgry_get_run', 'huntgry_queue', 'huntgry_list_reviews', 'huntgry_get_review', 'huntgry_list_applications', 'huntgry_apply_status']
     for (const t of tools) {
       const a = t.annotations!
       expect(a.destructiveHint, t.name).toBe(false)
@@ -64,7 +64,10 @@ describe('tool list', () => {
 
   it('offers no review decision, pipeline, cancel, stop or delete tool', async () => {
     const { tools } = await client.listTools()
-    for (const t of tools) expect(t.name).not.toMatch(/approve|rerun|re_run|discard|reject|pipeline|cancel|stop|delete|remove|finish|apply|submit/)
+    // #195's Apply tools end the apply session (the tab stays), never anything else.
+    const applyTools = ['huntgry_apply_start', 'huntgry_apply_status', 'huntgry_apply_answer', 'huntgry_apply_refill', 'huntgry_apply_cancel']
+    for (const t of tools.filter((t) => !applyTools.includes(t.name))) expect(t.name).not.toMatch(/approve|rerun|re_run|discard|reject|pipeline|cancel|stop|delete|remove|finish|apply|submit/)
+    for (const t of tools) expect(t.name).not.toMatch(/submit|sign_?in|login|password|credential|navigate|url_open|fact|forget|setting|remember/)
   })
 })
 
@@ -195,6 +198,12 @@ describe('review ids', () => {
       },
       open: async () => {
         throw new Error('unexpected open')
+      },
+      applyStatus: async () => {
+        throw new Error('unexpected apply status')
+      },
+      apply: async () => {
+        throw new Error('unexpected apply')
       }
     }
     const server = new McpServer({ name: 'huntgry', version: 'test' })

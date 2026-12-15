@@ -5,7 +5,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { MAX_ACTIVE_REQUESTS, bearerMatches, fromBrowser, isLoopbackHost, startMcpHttpServer, type McpHttpServer } from './http'
 import { newToken } from './token'
-import { fakeDesktop, type FakeDesktop } from './test-helpers'
+import { PRIVATE_VALUES, fakeDesktop, type FakeDesktop } from './test-helpers'
 import { TOOL_NAMES } from './tools'
 
 /**
@@ -157,6 +157,26 @@ describe('MCP over HTTP with the SDK client', () => {
       ])
       // The token never reaches the audit log.
       expect(JSON.stringify(lines)).not.toContain(token!)
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('#195: starts Apply and reads its status over HTTP; values stay in the app and the start is audited', async () => {
+    const client = await connect(token!)
+    try {
+      const start = (await client.callTool({ name: 'huntgry_apply_start', arguments: { jobId: 'url:1' } })) as CallToolResult
+      expect(start.isError, JSON.stringify(start.content)).toBeFalsy()
+      const status = (await client.callTool({ name: 'huntgry_apply_status', arguments: {} })) as CallToolResult
+      const all = JSON.stringify(status)
+      expect(all).toContain('Are you authorized to work in the US?')
+      for (const secret of PRIVATE_VALUES) expect(all, secret).not.toContain(secret)
+      const lines = await d.auditLines()
+      expect(lines.map((l) => [l.deviceId, l.name, l.started ? 'started' : l.ok])).toEqual([
+        ['claude-mcp', 'apply.start', 'started'],
+        ['claude-mcp', 'apply.start', true]
+      ])
+      expect(d.apply.calls.map((c) => c.name)).toEqual(['apply.start'])
     } finally {
       await client.close()
     }

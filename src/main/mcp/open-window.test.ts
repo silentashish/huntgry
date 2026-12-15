@@ -49,6 +49,17 @@ describe('OpenRequests', () => {
     expect(await pending).toBe('unconfirmed')
   })
 
+  it('#195: the Browser page request carries the page and the request id only, whatever else the target holds', async () => {
+    const requests = new OpenRequests(1000)
+    const shell = fakeWindow('shell')
+    const pending = requests.open(shell, { page: 'apply', url: 'https://evil.example.com' } as never)
+    const { payload } = shell.sent[0]
+    expect(Object.keys(payload).sort()).toEqual(['page', 'requestId'])
+    expect(payload.page).toBe('apply')
+    requests.ack(payload.requestId, 'opened')
+    expect(await pending).toBe('opened')
+  })
+
   it('refuses without a shell window', async () => {
     await expect(new OpenRequests().open(null, { page: 'jobs', jobId: 'url:1' })).rejects.toThrow('Huntgry has no window open.')
   })

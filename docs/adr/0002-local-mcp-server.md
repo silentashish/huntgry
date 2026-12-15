@@ -1,6 +1,6 @@
 # ADR-0002: A local MCP server for Claude, as a second caller of the remote gateway
 
-Status: **Accepted** · Date: 2026-12-14 · Issue: #193 · Related: [ADR-0001](0001-mobile-remote-control-relay.md)
+Status: **Accepted** · Date: 2026-12-14 · Issues: #193, #195 · Related: [ADR-0001](0001-mobile-remote-control-relay.md)
 
 ## Context
 
@@ -46,6 +46,22 @@ window (never a hidden helper window) is focused and sent the request, and it an
 that did not happen. A Board move is planned again after its write-ahead entry and refused if the
 card changed meanwhile.
 
+#195 adds a third write surface, Apply autofill: `Gateway.localApply` takes four actions only
+(start, fill again, answer one open question, end the session) and sends them to the Apply
+button's own service through a pinned adapter (`mcp/apply-service.ts`), audited as **Claude
+(MCP)** (the answer's text is never written), rate-limited (one start every 10 s, one fill or
+answer every 2 s per session, 30 a minute) and bound to the workspace the call checked: a session
+that started in another workspace is neither shown nor touched. `huntgry_apply_status` returns a
+projection (`remote/apply-view.ts`): field labels (the app's own for filled fields, page text
+redacted against the applicant's data), filled / needs-answer / skipped, opaque question
+references and the options of choices, never a value. By the owner's decision Claude's refill is
+the Fill button's manual fill and Claude may answer any listed question, filled ones included, so
+forms are filled completely; what Claude's actions learn is kept in the session, never saved. The adapter has no `remember`; submitting, signing in or typing
+a credential, saved facts and answers, the AI-answer and pick settings, Automation's `prepare` and
+navigating the browser are not reachable. A start shows the Browser page through the same
+one-purpose open request, which gains an `apply` shape carrying no address. See
+[docs/changes/195-mcp-autofill.md](../changes/195-mcp-autofill.md).
+
 This narrows ADR-0001's "nothing listens on the Mac" to the relay path. The MCP listener is a
 separate, opt-in exception on the loopback interface.
 
@@ -74,4 +90,10 @@ review decision or pipeline start reachable.
   to stopping the queue under a half-recorded write.
 - Add to Claude Code replaces only registrations Huntgry recorded adding (per Claude account), and
   needs a Claude Code that reads `mcp add-json` from stdin; otherwise the owner uses Copy command.
-- New MCP tools need a `LOCAL_COMMANDS` entry and a test change. That is deliberate.
+- New MCP tools need a `LOCAL_COMMANDS` entry (or, like the Board and Apply, a gateway method of
+  their own) and a test change. That is deliberate.
+- Apply autofill (#195) puts text Claude chose into a live web form. The user still reviews and
+  submits; a free-text answer is typed as a draft and the tool tells Claude to say so. Labels and
+  options of the page reach Claude as data (bounded, and named as data in the server's
+  instructions), so a hostile page can try to steer Claude through them; it cannot reach anything
+  beyond the four Apply actions.

@@ -45,6 +45,29 @@ import { parseEdits, parseFillReport, parsePageScan, parseUploadState, type Page
  */
 
 /** One browser tab, as the service needs it (wrapped around `WebContents` in ipc.ts). */
+/**
+ * A refusal or outcome the app words itself (no page text, no path, no value): safe to show to the user and, over
+ * MCP (#195), to Claude and the audit log. Anything else a fill throws stays a local diagnostic.
+ */
+export class ApplyRefusal extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ApplyRefusal'
+  }
+}
+
+const ENDED = 'This apply session has ended. Press Apply again.'
+/** MCP (#195): the session Claude asked about ended or was replaced while the call ran. */
+const ENDED_MEANWHILE = 'The apply session ended or was replaced while Huntgry worked on it. Check huntgry_apply_status.'
+
+/** Private strings of a session (#195), for redacting page text before it leaves the app over MCP. */
+export interface PrivateTerms {
+  /** Contact details and profile entries: redacted wherever page text appears (labels and options). */
+  profile: string[]
+  /** Answers typed, picked or remembered: redacted in labels (an option list naming them reveals no choice). */
+  answers: string[]
+}
+
 export interface ApplyPage {
   send(channel: string, payload: unknown): void
   /** Messages from this tab's preload; returns the unsubscribe function. */
@@ -92,13 +115,13 @@ export interface AnswersDeps {
 
 export interface ApplyDeps {
   workspace(): Promise<string>
-  /** Values from the current master profile. */
-  values(): Promise<FillValues>
+  /** Values from the master profile of `workspace` (the one the session starts in). */
+  values(workspace: string): Promise<FillValues>
   /**
    * The master profile's repeatable sections (#136: work experience, education, skills, websites), sent with every
    * fill for the adapters that fill them (Workday My Experience). Without it those sections are left alone.
    */
-  profile?(): Promise<FillProfile>
+  profile?(workspace: string): Promise<FillProfile>
   /** Remembered application answers (#71); without them only contact fields are filled. */
   answers?: AnswersDeps
   /**
@@ -214,6 +237,12 @@ interface Context {
   deferUploads: boolean
   /** The model calls after the last fill (`learn`: mapping, drafts and their refills), while they run. */
   learning: Promise<void> | null
+  /**
+   * Whether answers learned from this session (edits in the page, the model's mappings) are saved for later
+   * applications. Off while Claude drives the session over MCP (#195): learned answers then stay in the session;
+   * the user's own action in the app (Fill, an answer in the panel) turns it back on.
+   */
+  persist: boolean
 }
 
 interface Pending {
@@ -260,6 +289,16 @@ export class ApplyService {
     return this.quiet ? null : this.session
   }
 
+  /**
+   * The workspace the shown session started in (#195: Claude's calls are pinned to the workspace they
+   * checked), or null when no session is shown. Automation's unattended fill is never shown.
+   */
+  workspaceOf(sessionId?: string): string | null {
+    if (this.quiet || !this.ctx || !this.session) return null
+    if (sessionId !== undefined && this.ctx.sessionId !== sessionId) return null
+    return this.ctx.workspace
+  }
+
   /** A session is open or starting (Automation waits rather than ending the user's, #154). */
   busy(): boolean {
     return this.starting || (this.ctx !== null && !this.quiet)
@@ -271,10 +310,25 @@ export class ApplyService {
    * clicks (or two windows) cannot swap the session under each other.
    */
   async start(applicationId: string, seed?: PreparedSeed): Promise<ApplySession> {
-    if (this.starting) throw new Error('Another Apply is still starting. Try again in a moment.')
+    if (this.starting) throw new ApplyRefusal('Another Apply is still starting. Try again in a moment.')
     this.starting = true
     try {
       return await this.open(applicationId, { seed })
+    } finally {
+      this.starting = false
+    }
+  }
+
+  /**
+   * Claude's start over MCP (#195): the Apply button's start, in the workspace the gateway checked (every read of
+   * the application, the profile and the answers uses it, and the start is refused if another workspace is open by
+   * the time the tab would open), with learned answers kept in the session.
+   */
+  async startForMcp(applicationId: string, workspace: string): Promise<ApplySession> {
+    if (this.starting) throw new ApplyRefusal('Another Apply is still starting. Try again in a moment.')
+    this.starting = true
+    try {
+      return await this.open(applicationId, { workspace, persist: false })
     } finally {
       this.starting = false
     }
@@ -399,27 +453,33 @@ export class ApplyService {
     }
   }
 
-  private async open(applicationId: string, { seed, prepare = false }: { seed?: PreparedSeed; prepare?: boolean } = {}): Promise<ApplySession> {
-    const workspace = await this.deps.workspace()
+  private async open(
+    applicationId: string,
+    { seed, prepare = false, workspace: pinned, persist = true }: { seed?: PreparedSeed; prepare?: boolean; workspace?: string; persist?: boolean } = {}
+  ): Promise<ApplySession> {
+    const workspace = pinned ?? (await this.deps.workspace())
     const folder = await resolveApplicationFolder(workspace, applicationId)
     const record = await readApplication(workspace, folder)
     // An unattended result is applied only once the user approved it on the Review page (#31). Automation may
     // prepare an Unreviewed one (#154): the user approves it when opening the filled form.
     const review = record.tracking.review
     const unreviewed = prepare && review?.state === 'unreviewed' ? null : reviewBlocker(review)
-    if (unreviewed) throw new Error(unreviewed)
+    if (unreviewed) throw new ApplyRefusal(unreviewed)
     // An approval vouches for the files the user saw; if they changed since, it no longer holds.
     const drift = await approvalDrift(workspace, applicationId)
-    if (drift) throw new Error(drift)
-    if (!record.jobUrl) throw new Error('This application has no posting URL. Add it in the application drawer first.')
+    if (drift) throw new ApplyRefusal(drift)
+    if (!record.jobUrl) throw new ApplyRefusal('This application has no posting URL. Add it in the application drawer first.')
     const resumePath = await resolveApplicationFile(workspace, applicationId, 'resume.pdf').catch(() => {
-      throw new Error('This application has no resume.pdf yet. Build it in Tailor first.')
+      throw new ApplyRefusal('This application has no resume.pdf yet. Build it in Tailor first.')
     })
     const coverPath = await resolveApplicationFile(workspace, applicationId, 'cover.pdf').catch(() => null)
-    const values = await this.deps.values()
-    const profile = (await this.deps.profile?.().catch(() => null)) ?? EMPTY_FILL_PROFILE
+    const values = await this.deps.values(workspace)
+    const profile = (await this.deps.profile?.(workspace).catch(() => null)) ?? EMPTY_FILL_PROFILE
     const answers = (await this.deps.answers?.load(workspace).catch(() => null)) ?? NO_ANSWERS
     const applyUrl = applyUrlFor(record.jobUrl)
+    // The application, its files, the profile and the answers were all read from `workspace`: if another one is open
+    // by now, nothing is opened (the session would mix two people's data, or not be the one the caller checked).
+    if ((await this.deps.workspace().catch(() => null)) !== workspace) throw new ApplyRefusal('The workspace open in Huntgry changed; Apply was not started.')
 
     this.end()
     this.quiet = prepare
@@ -460,7 +520,8 @@ export class ApplyService {
       confirmedSeq: null,
       timers: new Set(),
       deferUploads: prepare,
-      learning: null
+      learning: null,
+      persist
     }
     this.ctx = ctx
     this.session = {
@@ -579,8 +640,56 @@ export class ApplyService {
   /** Detects and fills the tab's current page (Fill form / Fill again). */
   async fill(sessionId: string): Promise<ApplySession> {
     const ctx = this.require(sessionId)
+    // The user's own action in the app: what the session learns is saved again.
+    ctx.persist = true
     await this.fillPage(ctx, { user: true })
     return this.session as ApplySession
+  }
+
+  /**
+   * Claude's Fill again over MCP (#195). By the owner's decision it is the desktop Fill button's own manual fill
+   * (`fillPage({ user: true })`), so a form is filled completely wherever the user has taken the tab. What differs
+   * from the button: learned answers stay in the session (nothing is saved as a side effect), it resolves with this
+   * session or refuses when it ended or was replaced meanwhile, and a failed fill is a refusal.
+   */
+  async fillForMcp(sessionId: string): Promise<ApplySession> {
+    const ctx = this.require(sessionId)
+    ctx.persist = false
+    await this.fillPage(ctx, { user: true, persist: false })
+    const session = this.sessionFor(ctx, sessionId)
+    if (session.status === 'error') throw new ApplyRefusal('Filling failed. The user checks the page in Huntgry’s browser.')
+    return session
+  }
+
+  /** This session as it is now, or a refusal if it ended or another replaced it (#195). */
+  private sessionFor(ctx: Context, sessionId: string): ApplySession {
+    if (this.ctx !== ctx || !this.session || this.session.id !== sessionId) throw new ApplyRefusal(ENDED_MEANWHILE)
+    return this.session
+  }
+
+  /**
+   * What must not leave the app in page text (#195): the profile's contact details and entries, and every answer
+   * this session typed, picked, remembered or drafted. Empty when the session is not the shown one.
+   */
+  privateTerms(sessionId: string): PrivateTerms {
+    const ctx = this.ctx
+    if (!ctx || this.quiet || ctx.sessionId !== sessionId) return { profile: [], answers: [] }
+    const profile = [
+      ...Object.values(ctx.values),
+      ...ctx.profile.experience.flatMap((e) => [e.company, e.role, e.location]),
+      ...ctx.profile.education.flatMap((e) => [e.school, e.degree, e.field, e.gpa]),
+      ...ctx.profile.websites
+    ]
+    const answers = [
+      ...Object.values(ctx.answers.facts),
+      ...Object.values(ctx.answers.questions).map((q) => q.value),
+      ...Object.values(ctx.once),
+      ...Object.values(ctx.aiOnce).map((a) => a.value),
+      ...ctx.drafts.values(),
+      ...(this.session?.report?.fields ?? []).flatMap((f) => [f.value, f.suggestion])
+    ]
+    const clean = (list: Array<string | null | undefined>) => [...new Set(list.map((v) => (typeof v === 'string' ? v.trim() : '')).filter((v) => v.length >= 3))]
+    return { profile: clean(profile), answers: clean(answers) }
   }
 
   cancel(sessionId: string): void {
@@ -593,8 +702,7 @@ export class ApplyService {
   }
 
   private require(sessionId: string): Context {
-    if (!this.ctx || this.ctx.sessionId !== sessionId)
-      throw new Error('This apply session has ended. Press Apply again.')
+    if (!this.ctx || this.ctx.sessionId !== sessionId) throw new ApplyRefusal(ENDED)
     return this.ctx
   }
 
@@ -742,7 +850,7 @@ export class ApplyService {
    * rest of the work (uploads, the final status) is dropped, so it can never
    * touch the next document or overwrite "submitted" with "filled".
    */
-  private async fillPage(ctx: Context, { user = false }: { user?: boolean } = {}): Promise<void> {
+  private async fillPage(ctx: Context, { user = false, persist = ctx.persist }: { user?: boolean; persist?: boolean } = {}): Promise<void> {
     const seq = ctx.loadSeq
     // The site shows its "application submitted" page: there is no form left to fill (#119). Fill form pressed there
     // ("Not yet" in the panel) overrules the detection: the form may still be open.
@@ -757,7 +865,7 @@ export class ApplyService {
     const current = () => this.ctx === ctx && ctx.loadSeq === seq && ctx.confirmedSeq !== seq
     this.update({ status: 'filling', message: null })
     try {
-      await this.collectEdits(ctx)
+      await this.collectEdits(ctx, persist)
       await this.refreshPick(ctx)
       if (!current()) return
       // The preload waits for the page to settle, fills, then checks a moment later that the values held.
@@ -796,7 +904,7 @@ export class ApplyService {
       this.markHandled(ctx, report)
       report = this.withAi(ctx, this.withDrafts(ctx, report))
       this.update({ status: 'filled', ats: report.ats, report, message: summary(report.fields) })
-      ctx.learning = this.learn(ctx, report, seq).catch(() => undefined)
+      ctx.learning = this.learn(ctx, report, seq, persist).catch(() => undefined)
       if (ctx.recheck) {
         ctx.recheck = false
         // Fields the step rendered meanwhile get filled now (finally clears fillingSeq first).
@@ -854,10 +962,10 @@ export class ApplyService {
    * correction made a moment ago is stored before the page is filled again. A page that does not answer changes
    * nothing.
    */
-  private async collectEdits(ctx: Context): Promise<void> {
+  private async collectEdits(ctx: Context, persist = ctx.persist): Promise<void> {
     if (!this.deps.answers || !this.session?.report?.fields.some((f) => f.question)) return
     const reply = await this.request(ctx, AUTOFILL_CHANNELS.edits, {}, 2000).catch(() => null)
-    if (reply !== null && this.ctx === ctx) await this.learnEdits(ctx, parseEdits(reply)).catch(() => undefined)
+    if (reply !== null && this.ctx === ctx) await this.learnEdits(ctx, parseEdits(reply), persist).catch(() => undefined)
   }
 
   /**
@@ -866,7 +974,7 @@ export class ApplyService {
    * (#82: drafts are this application's only), a select or radio answer one of the reported options. The same
    * value is not stored twice.
    */
-  private async learnEdits(ctx: Context, { url, edits }: { url: string; edits: PageEdit[] }): Promise<void> {
+  private async learnEdits(ctx: Context, { url, edits }: { url: string; edits: PageEdit[] }, persist = ctx.persist): Promise<void> {
     const answers = this.deps.answers
     const report = this.session?.report
     if (!answers || !report || !url || url !== report.url) return
@@ -883,7 +991,8 @@ export class ApplyService {
       if (ctx.aiOnce[field.question]) continue
       learned.push({ question: field.question, label: field.label, fact: field.fact ?? null, value })
     }
-    if (learned.length === 0) return
+    // Not saved while Claude drives the session (#195): `once` above keeps them for this session.
+    if (learned.length === 0 || !persist) return
     // Stored in the session's own workspace, even if the user switched workspaces meanwhile.
     for (const answer of learned) await answers.remember(ctx.workspace, answer).catch(() => undefined)
     const loaded = await answers.load(ctx.workspace).catch(() => null)
@@ -897,10 +1006,10 @@ export class ApplyService {
    * suggestions; they are never written until the user confirms one. A
    * missing CLI, a timeout or a bad reply leaves the fields as they are.
    */
-  private async learn(ctx: Context, report: FillReport, seq: number): Promise<void> {
+  private async learn(ctx: Context, report: FillReport, seq: number, persist = ctx.persist): Promise<void> {
     // "Use AI to answer unknown questions" off (#136): no model call at all.
     if (!ctx.ai) return
-    await this.mapUnknown(ctx, report, seq)
+    await this.mapUnknown(ctx, report, seq, persist)
     await this.draft(ctx, report, seq)
   }
 
@@ -911,7 +1020,7 @@ export class ApplyService {
    * answer came back for the page that is still loaded, the page is filled again: the answers are written and the
    * panel shows them as "AI answers; check them". Otherwise the lines get the suggestions.
    */
-  private async mapUnknown(ctx: Context, report: FillReport, seq: number): Promise<void> {
+  private async mapUnknown(ctx: Context, report: FillReport, seq: number, persist = ctx.persist): Promise<void> {
     const answers = this.deps.answers
     if (!answers) return
     const unknown = new Map<string, FieldReport>()
@@ -959,7 +1068,8 @@ export class ApplyService {
       .filter((l) => !l.value || l.reusable || l.fact)
       .map(({ question, label, fact, value, reusable }) => ({ question, label, fact, value: reusable ? value : null }))
     // Stored in the session's own workspace, even if the user switched workspaces meanwhile.
-    if (stored.length) await answers.rememberMappings(ctx.workspace, stored).catch(() => undefined)
+    // While Claude drives the session (#195) the mappings stay in the session (`ctx.answers` below), unsaved.
+    if (stored.length && persist) await answers.rememberMappings(ctx.workspace, stored).catch(() => undefined)
     for (const l of stored) {
       ctx.answers.questions[l.question] ??= { fact: l.fact, confirmed: false, ...(l.value ? { value: l.value } : {}) }
     }
@@ -979,7 +1089,7 @@ export class ApplyService {
     // Something can be written now: a model answer, or a mapping to a stored, non-sensitive fact.
     const writable = learned.some((l) => l.value || (l.fact && !FACTS[l.fact].sensitive && ctx.answers.facts[l.fact]))
     if (!writable || !ctx.ai || ctx.fillingSeq !== null || ctx.loadSeq !== seq || ctx.confirmedSeq === seq) return
-    await this.refill(ctx).catch(() => undefined)
+    await this.refill(ctx, persist).catch(() => undefined)
   }
 
   /**
@@ -1072,29 +1182,56 @@ export class ApplyService {
    */
   async answer(sessionId: string, fieldId: string, value: string, remember: boolean): Promise<ApplySession> {
     const ctx = this.require(sessionId)
+    // The user's own answer in the panel: what the session learns is saved again.
+    ctx.persist = true
+    await this.answerIn(ctx, fieldId, value, { remember, persist: true })
+    return this.session as ApplySession
+  }
+
+  /**
+   * Claude's answer over MCP (#195): like an answer in the panel, any question the report lists (by the owner's
+   * decision, a filled one too, so a form is filled completely; a correction of an AI answer replaces it), but never
+   * remembered and with learned answers kept in the session. Resolves with this session once the page shows the
+   * answer; refuses when it ended or was replaced meanwhile, or when the page did not take it.
+   */
+  async answerForMcp(sessionId: string, fieldId: string, value: string): Promise<ApplySession> {
+    const ctx = this.require(sessionId)
+    ctx.persist = false
     const field = this.session?.report?.fields.find((f) => f.fieldId === fieldId)
-    if (!field?.question) throw new Error('That question is no longer on the page. Press Fill again.')
+    await this.answerIn(ctx, fieldId, value, { remember: false, persist: false })
+    const session = this.sessionFor(ctx, sessionId)
+    // The page must show this answer (a field the person changed since keeps their value: that is not a success).
+    const after = session.report?.fields.find((f) => f.question === field?.question && f.fieldId === fieldId)
+    if (!after || !['filled', 'kept'].includes(after.outcome) || !sameAnswer(after.value, value)) {
+      throw new ApplyRefusal('The page did not keep the answer; the question is still open. The user checks it in Huntgry’s browser.')
+    }
+    return session
+  }
+
+  private async answerIn(ctx: Context, fieldId: string, value: string, { remember, persist }: { remember: boolean; persist: boolean }): Promise<void> {
+    const field = this.session?.report?.fields.find((f) => f.fieldId === fieldId)
+    if (!field?.question) throw new ApplyRefusal('That question is no longer on the page. Press Fill again.')
     const answer = value.trim()
-    if (!answer || answer.length > 500) throw new Error('Type an answer (at most 500 characters).')
+    if (!answer || answer.length > 500) throw new ApplyRefusal('Type an answer (at most 500 characters).')
     if ((field.kind === 'select' || field.kind === 'radio') && !(field.options ?? []).includes(answer)) {
-      throw new Error('Pick one of the options the page offers.')
+      throw new ApplyRefusal('Pick one of the options the page offers.')
     }
     if (remember && this.deps.answers) {
       await this.deps.answers.remember(ctx.workspace, { question: field.question, label: field.label, fact: field.fact ?? null, value: answer })
       ctx.answers = (await this.deps.answers.load(ctx.workspace).catch(() => null)) ?? ctx.answers
     }
-    if (this.ctx !== ctx) throw new Error('This apply session has ended. Press Apply again.')
+    if (this.ctx !== ctx) throw new ApplyRefusal(ENDED)
+    // A correction of an AI answer (#136), or of an answer given earlier this session (#195), replaces what Huntgry
+    // wrote, never what the person typed since (the page keeps a value that differs from `replace`).
+    if (field.outcome === 'filled' && field.value && (field.suggestedBy === 'model' || ctx.once[field.question] === field.value)) ctx.replace[field.question] = field.value
     // This page takes the exact option the user picked (a saved fact may match several of its options).
     ctx.once[field.question] = answer
-    // A correction of an AI answer (#136) replaces what Huntgry wrote, never what the person typed since.
-    if (field.outcome === 'filled' && field.suggestedBy === 'model' && field.value) ctx.replace[field.question] = field.value
-    await this.refill(ctx)
-    return this.session as ApplySession
+    await this.refill(ctx, persist)
   }
 
   /** Fills the current page again for an answer, without uploading again; the report keeps the upload lines. */
-  private async refill(ctx: Context): Promise<void> {
-    if (ctx.fillingSeq !== null) throw new Error('Huntgry is still filling this page. Try again in a moment.')
+  private async refill(ctx: Context, persist = ctx.persist): Promise<void> {
+    if (ctx.fillingSeq !== null) throw new ApplyRefusal('Huntgry is still filling this page. Try again in a moment.')
     const seq = ctx.loadSeq
     // The site already shows its "application submitted" page: there is no form left to fill (#119).
     if (ctx.confirmedSeq === seq || this.session?.status === 'submitted-detected') return
@@ -1103,8 +1240,10 @@ export class ApplyService {
     // form it was made for: never for the confirmation page, never over "Submitted" (#119).
     const current = () => this.ctx === ctx && ctx.loadSeq === seq && ctx.confirmedSeq !== seq
     try {
-      await this.collectEdits(ctx)
+      await this.collectEdits(ctx, persist)
       await this.refreshPick(ctx)
+      // Cancelled, replaced, navigated or submitted while the edits and settings were read: send nothing to the page.
+      if (!current()) return
       const text = parseFillReport(await this.request(ctx, AUTOFILL_CHANNELS.fill, { ...this.fillPayload(ctx), text: true }, this.fillTimeout()))
       if (!current() || (text.step && text.step !== 'form')) return
       const previous = this.session?.report
@@ -1307,6 +1446,12 @@ function unhandled(ctx: Context, scan: PageScan): boolean {
 const BUSY = 'The site is still working on this step (for example, reading your resume). Huntgry fills it once it is done.'
 
 /** What the user does on a step that is theirs. Huntgry never presses the site's buttons. */
+/** The page shows `answer` (report values are cut at 200 characters; case and outer spaces aside). */
+function sameAnswer(shown: string | undefined, answer: string): boolean {
+  const norm = (v: string) => v.trim().toLowerCase().slice(0, 200)
+  return shown !== undefined && norm(shown) === norm(answer)
+}
+
 function stepMessage(ats: ApplyAts, step: AdapterStep, title: string | null): string {
   const workday = ats === 'workday'
   switch (step) {

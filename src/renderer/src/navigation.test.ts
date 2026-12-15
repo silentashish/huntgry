@@ -126,6 +126,12 @@ describe('openJobLocation (#193, huntgry_open_job)', () => {
     expect(openJobLocation({ page: 'board', applicationId: 'eng/acme/1' })).toEqual(locationOf('board', { applicationId: 'eng/acme/1' }))
   })
 
+  it('#195: apply shows the Browser page as it is, never an address from the event', () => {
+    expect(openJobLocation({ page: 'apply' })).toEqual(locationOf('browser'))
+    expect(openJobLocation({ page: 'apply', url: 'https://evil.example.com' })).toEqual(locationOf('browser'))
+    expect(openJobDecision({ page: 'apply', requestId: 'r1' }, { prompting: false, guarded: true })?.outcome).toBe('pending')
+  })
+
   it('is not a general navigation channel: anything else is ignored', () => {
     for (const bad of [null, 'jobs', {}, { page: 'settings' }, { page: 'tailor', jobId: 'url:1' }, { page: 'jobs' }, { page: 'jobs', jobId: '' }, { page: 'board', jobId: 'url:1' }, { page: 'browser', url: 'https://evil.example.com' }]) {
       expect(openJobLocation(bad), JSON.stringify(bad)).toBeNull()

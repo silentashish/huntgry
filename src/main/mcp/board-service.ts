@@ -10,6 +10,9 @@ import { queueForRemote } from '../queue/ipc'
 import type { GatewayServices } from '../remote/gateway'
 import { shellWindow } from '../shell-window'
 import { OpenRequests } from './open-window'
+import { applyForMcp } from '../apply/ipc'
+import { requireCurrentWorkspace } from '../current-workspace'
+import { pinnedApply } from './apply-service'
 
 /** Open requests waiting for the shell window's answer (see `ipc.ts`, `mcp:open-job-ack`). */
 export const openRequests = new OpenRequests()
@@ -49,3 +52,18 @@ export const boardForRemote: NonNullable<GatewayServices['board']> = {
     if (process.platform === 'darwin') app.focus({ steal: true })
   })
 }
+
+const focusApp = () => {
+  if (process.platform === 'darwin') app.focus({ steal: true })
+}
+
+/**
+ * Apply autofill for Claude (#195): the Apply button's service, pinned to the workspace the
+ * gateway checked. `show` brings the shell window forward on the Browser page, where the Apply
+ * panel follows the session, as the Apply button does after a start.
+ */
+export const applyForRemote: NonNullable<GatewayServices['apply']> = pinnedApply(
+  applyForMcp,
+  async () => (await requireCurrentWorkspace()).path,
+  () => openRequests.open(shellWindow(), { page: 'apply' }, focusApp)
+)

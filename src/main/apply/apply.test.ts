@@ -409,6 +409,19 @@ describe('ApplyService', () => {
     await expect(service.start('../../etc/x')).rejects.toThrow()
   })
 
+  it('#195: workspaceOf names the workspace of the shown session only', async () => {
+    await application({ 'job-description.md': `Engineer\n${GH_URL}\n`, 'resume.pdf': '%PDF' })
+    const tab = new FakeTab(fixture('greenhouse-form.html'), GH_URL)
+    const { service } = setup(tab)
+    expect(service.workspaceOf()).toBeNull()
+    const session = await service.start(ID)
+    expect(service.workspaceOf()).toBe(ws)
+    expect(service.workspaceOf(session.id)).toBe(ws)
+    expect(service.workspaceOf('00000000-0000-4000-8000-000000000000')).toBeNull()
+    service.cancel(session.id)
+    expect(service.workspaceOf(session.id)).toBeNull()
+  })
+
   it('opens the apply page, fills it, uploads resume.pdf over CDP and never submits', async () => {
     const dir = await application({ 'job-description.md': `Engineer\n${GH_URL}\n`, 'resume.pdf': '%PDF' })
     const tab = new FakeTab(fixture('greenhouse-form.html'), GH_URL)
@@ -1936,6 +1949,121 @@ describe('application answers (#71)', () => {
       expect((await readAnswers(ws)).questions[field.question!]).toMatchObject({ value: 'No', source: 'user', confirmed: true })
       expect(checked(tab)).toBe('n')
       expect(line(service, LABEL)).toMatchObject({ outcome: 'filled', value: 'No' })
+    })
+
+    describe('over MCP (#195)', () => {
+      const fills = (tab: FakeTab) => tab.sent.filter((c) => c === AUTOFILL_CHANNELS.fill).length
+      const pick = (tab: FakeTab, value: string) => {
+        const doc = tab.dom.window.document
+        watchUserEdits(doc, { isUserEvent: () => true })
+        const radio = doc.querySelector<HTMLInputElement>(`input[value="${value}"]`)!
+        radio.checked = true
+        radio.dispatchEvent(new tab.dom.window.Event('change', { bubbles: true }))
+      }
+
+      async function mcpSession(deps: AnswersDeps, extra: Partial<ApplyDeps> = {}) {
+        await application({ 'job-description.md': `Engineer\n${POSTING}\n`, 'resume.pdf': '%PDF' })
+        const tab = new FakeTab('', `${POSTING}/apply`)
+        const ctx = setup(tab, undefined, { answers: deps, ...extra })
+        const session = await ctx.service.startForMcp(ID, ws)
+        tab.load(GO(1), `${POSTING}/apply`)
+        await until(ctx.service, 'filled')
+        return { ...ctx, tab, id: session.id }
+      }
+
+      it('keeps what Claude’s start and fill learn in the session (no mapping, no edit saved), with AI answers on; the user’s own Fill saves again', async () => {
+        const { map, calls } = model()
+        const { deps } = answers({}, map)
+        const { service, tab, id } = await mcpSession(deps)
+        // The model's answer is written into this page, as in the app…
+        await vi.waitFor(() => expect(line(service, LABEL)).toMatchObject({ outcome: 'filled', value: 'Yes', suggestedBy: 'model' }))
+        expect(calls).toHaveLength(1)
+        // …but neither it nor the EEO mapping is stored for later applications.
+        expect((await readAnswers(ws)).questions).toEqual({})
+        // The person corrects it in the page, then Claude fills again: kept in the page and the session, not saved.
+        pick(tab, 'n')
+        await service.fillForMcp(id)
+        expect(checked(tab)).toBe('n')
+        expect((await readAnswers(ws)).questions).toEqual({})
+        // The person's own Fill in the app saves what they change from then on.
+        pick(tab, 'y')
+        await service.fill(id)
+        await vi.waitFor(async () => expect(Object.values((await readAnswers(ws)).questions)).toEqual(expect.arrayContaining([expect.objectContaining({ label: LABEL, value: 'Yes', source: 'user' })])))
+      })
+
+      it('refills with the Fill button’s own manual fill (owner’s decision), even on a page of another origin, saving nothing', async () => {
+        const { deps } = answers({}, model().map)
+        const { service, tab, id } = await mcpSession(deps, { aiAnswers: async () => false })
+        tab.load(GO(1), 'https://evil.example.com/apply')
+        await until(service, 'ready')
+        const before = fills(tab)
+        const after = await service.fillForMcp(id)
+        expect(after).toMatchObject({ id, status: 'filled' })
+        expect(fills(tab)).toBeGreaterThan(before)
+        expect((tab.dom.window.document.querySelector('input[name="email"]') as HTMLInputElement).value).toBe(VALUES.email)
+        expect((await readAnswers(ws)).questions).toEqual({})
+      })
+
+      it('starts in the workspace it was given and opens nothing once another one is open', async () => {
+        await application({ 'job-description.md': `Engineer\n${POSTING}\n`, 'resume.pdf': '%PDF' })
+        const tab = new FakeTab('', `${POSTING}/apply`)
+        let open = ws
+        const read: string[] = []
+        const { service, opened } = setup(tab, undefined, {
+          workspace: async () => open,
+          values: async (w) => {
+            read.push(w)
+            // The user switches workspace while the profile is read.
+            open = '/another/workspace'
+            return VALUES
+          }
+        })
+        await expect(service.startForMcp(ID, ws)).rejects.toThrow('The workspace open in Huntgry changed; Apply was not started.')
+        expect(read).toEqual([ws])
+        expect(opened).toEqual([])
+        expect(service.current()).toBeNull()
+      })
+
+      it('an answer cancelled before its fill is sent sends nothing to the page', async () => {
+        let gate: (() => void) | null = null
+        let hold = false
+        const { deps } = answers({}, model().map)
+        const { service, tab, id } = await mcpSession(deps, {
+          aiAnswers: async () => false,
+          pickWidgets: async () => {
+            if (hold) await new Promise<void>((r) => (gate = r))
+            return false
+          }
+        })
+        const field = line(service, LABEL)
+        expect(field.outcome).not.toBe('filled')
+        hold = true
+        const pending = service.answerForMcp(id, field.fieldId!, 'Yes')
+        await vi.waitFor(() => expect(gate).not.toBeNull())
+        const before = fills(tab)
+        service.cancel(id)
+        gate!()
+        await expect(pending).rejects.toThrow(/ended or was replaced/)
+        expect(fills(tab)).toBe(before)
+        expect(checked(tab)).toBeUndefined()
+      })
+
+      it('answers a question and resolves once the page shows it; a filled answer (an AI answer) can be corrected (owner’s decision); never remembered', async () => {
+        const { map } = model()
+        const { deps } = answers({}, map)
+        const plain = await mcpSession(deps, { aiAnswers: async () => false })
+        const open = line(plain.service, LABEL)
+        const after = await plain.service.answerForMcp(plain.id, open.fieldId!, 'No')
+        expect(after.id).toBe(plain.id)
+        expect(after.report!.fields.find((f) => f.label === LABEL)).toMatchObject({ outcome: 'filled' })
+        expect(checked(plain.tab)).toBe('n')
+        // A filled answer is corrected in place; a choice must still be one of the options.
+        await expect(plain.service.answerForMcp(plain.id, open.fieldId!, 'Maybe')).rejects.toThrow('Pick one of the options the page offers.')
+        await plain.service.answerForMcp(plain.id, open.fieldId!, 'Yes')
+        expect(checked(plain.tab)).toBe('y')
+        // Never remembered.
+        expect((await readAnswers(ws)).questions).toEqual({})
+      })
     })
   })
 

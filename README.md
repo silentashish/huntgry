@@ -599,6 +599,23 @@ off, revoke every registered copy; click **Add to Claude Code** again afterwards
 [docs/changes/193-mcp-server.md](docs/changes/193-mcp-server.md),
 [ADR-0002](docs/adr/0002-local-mcp-server.md).
 
+Claude can also run **Apply autofill** for you: "apply to the Acme job" opens that application's
+apply page in Huntgry's browser, brings the window forward on the Browser page and fills the form,
+exactly like the Apply button (an application already marked applied needs your yes first).
+Claude then tells you which fields were filled and which questions are left, by their labels only:
+the values typed into the page (your contact details, address, sponsorship and EEO answers) are
+never in what Huntgry sends Claude, and page text that names them shows `[private]`. It can answer
+any question the form lists, or correct one (a choice must be one of the page's options; a
+free-text answer it drafts is for you to read), fill the page again after you moved to the next
+step (the same as **Fill form** in the app), or end the session. It never submits, never signs in
+or types a password or verification code, and never changes your saved answers or settings (what
+it learns stays with that application): **you review the page and press Submit yourself.** This is
+about what Claude receives: with Settings → *Use AI to answer unknown questions* on, the Apply
+service still makes its own model calls with the question texts, the job description and your
+master profile or tailored resume, exactly as when you press Apply; turn the setting off to stop
+them. Design:
+[docs/changes/195-mcp-autofill.md](docs/changes/195-mcp-autofill.md).
+
 ## Support
 
 Huntgry is a free, personal project. If it saved you an evening of rewriting resumes, you can buy me a coffee:

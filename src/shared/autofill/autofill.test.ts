@@ -851,3 +851,26 @@ describe('picking remembered answers in click-only widgets (#71, owner decision)
     check()
   })
 })
+
+describe('sign-in secrets (#195)', () => {
+  it('never fills or reports a one-time or verification code field, whatever its label says', () => {
+    const dom = new JSDOM(
+      `<form>
+        <label>Email <input name="email" type="email"></label>
+        <label>Code <input name="code" autocomplete="one-time-code"></label>
+        <label>Postal code <input name="postal_code" autocomplete="postal-code"></label>
+        <label>Enter the code we sent <input id="verification_code"></label>
+        <label>PIN <input name="mfa-pin" autocomplete="off"></label>
+        <label>Choose a password <input name="pw" type="text" autocomplete="new-password"></label>
+        <input type="file" name="resume"><button type="submit">Send</button>
+      </form>`,
+      { url: 'https://jobs.example.com/apply' }
+    )
+    const report = fillPage(dom.window.document, VALUES)
+    const labels = report.fields.map((f) => f.label)
+    expect(labels).toEqual(expect.arrayContaining(['Email', 'Postal code']))
+    for (const secret of ['Code', 'Enter the code we sent', 'PIN', 'Choose a password']) expect(labels, secret).not.toContain(secret)
+    const doc = dom.window.document
+    for (const sel of ['input[name="code"]', '#verification_code', 'input[name="mfa-pin"]', 'input[name="pw"]']) expect((doc.querySelector(sel) as HTMLInputElement).value, sel).toBe('')
+  })
+})
