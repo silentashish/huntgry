@@ -21,6 +21,7 @@ import { AppearanceCard } from './AppearanceCard'
 import { JobrightCard } from './JobrightCard'
 import { PricingCard } from './PricingCard'
 import { RemoteCard } from './RemoteCard'
+import { ClaudeMcpCard } from './ClaudeMcpCard'
 import { SavedAnswersCard } from './SavedAnswersCard'
 import { SectionNav, sectionDomId, SettingsSection, type SettingsSectionId } from './SectionNav'
 import { PathText, SettingsCard, toneOfColor } from './SettingsCard'
@@ -46,7 +47,7 @@ const ENV_SECTIONS: readonly SettingsSectionId[] = [
   'claude',
   'skill-dependencies'
 ]
-const ALWAYS_SECTIONS: readonly SettingsSectionId[] = ['jobright', 'remote-control', 'appearance', 'about']
+const ALWAYS_SECTIONS: readonly SettingsSectionId[] = ['jobright', 'remote-control', 'claude-mcp', 'appearance', 'about']
 
 /**
  * Settings (#116, Figma "Settings"): a sticky section nav on the left and the cards on the right:
@@ -363,6 +364,10 @@ brew install poppler`}</Code>
 
           <SettingsSection id="remote-control">
             <RemoteCard />
+          </SettingsSection>
+
+          <SettingsSection id="claude-mcp">
+            <ClaudeMcpCard />
           </SettingsSection>
 
           <SettingsSection id="appearance">

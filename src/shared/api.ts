@@ -8,6 +8,7 @@ import type { RunnerApi } from './runner-types'
 import type { GraphApi } from './graph-types'
 import type { InsightsApi } from './insights-types'
 import type { JobsApi } from './jobs-types'
+import type { McpApi } from './mcp-types'
 import type { PipelineApi } from './pipeline-types'
 import type { QueueApi } from './queue-types'
 import type { ReviewApi } from './review-types'
@@ -47,6 +48,8 @@ export interface HuntgryApi {
   automation: AutomationApi
   /** Remote control: the relay session, its credentials and paired phones (ADR-0001). */
   remote: RemoteApi
+  /** Claude (MCP) (#193): the local MCP server Claude Code calls, its switch and token. */
+  mcp: McpApi
   /** Main → renderer events, restricted to `EVENT_CHANNELS`. */
   on: Subscribe
 }
