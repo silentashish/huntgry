@@ -96,16 +96,46 @@ if (agent === 'claude' && args[0] === 'auth' && args[1] === 'status') {
   process.exit(0)
 }
 
-// `claude mcp add|remove …` (Settings → Claude (MCP), #193): recorded, never touches a real Claude config.
-// `remove` of a name never added fails like the real CLI does.
+// `claude mcp get|add|remove …` (Settings → Claude (MCP), #193): recorded, and kept in a registry under
+// $FAKE_AGENT_HOME (never a real Claude config). Output and failures follow the real CLI's wording.
 if (agent === 'claude' && args[0] === 'mcp') {
   mark({ mode: 'mcp', args })
+  const file = home ? join(home, 'mcp-registry.json') : null
+  let registry = {}
+  try {
+    registry = file ? JSON.parse(readFileSync(file, 'utf8')) : {}
+  } catch {
+    registry = {}
+  }
+  const save = () => file && writeFileSync(file, JSON.stringify(registry))
+  const name = args[1] === 'add' ? args[6] : args[args.length - 1]
+  if (args[1] === 'get') {
+    const r = registry[name]
+    if (!r) {
+      process.stderr.write(`No MCP server found with name: ${name}\n`)
+      process.exit(1)
+    }
+    process.stdout.write(`${name}:\n  Scope: User config (available in all your projects)\n  Status: ✔ Connected\n  Type: http\n  URL: ${r.url}\n  Headers:\n    Authorization: [REDACTED]\n`)
+    process.exit(0)
+  }
   if (args[1] === 'remove') {
-    process.stderr.write(`No MCP server found with name: ${args[args.length - 1]}\n`)
-    process.exit(1)
+    if (!registry[name]) {
+      process.stderr.write(`No MCP server found with name: ${name}\n`)
+      process.exit(1)
+    }
+    delete registry[name]
+    save()
+    process.stdout.write(`Removed MCP server ${name} from user config\n`)
+    process.exit(0)
   }
   if (args[1] === 'add') {
-    process.stdout.write(`Added HTTP MCP server ${args[6]} with URL: ${args[7]} to user config\n`)
+    if (registry[name]) {
+      process.stderr.write(`MCP server ${name} already exists in user config\n`)
+      process.exit(1)
+    }
+    registry[name] = { url: args[7] }
+    save()
+    process.stdout.write(`Added HTTP MCP server ${name} with URL: ${args[7]} to user config\n`)
     process.exit(0)
   }
   process.exit(0)

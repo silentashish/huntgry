@@ -13,7 +13,8 @@ import { Shell } from '../pages/shell'
  * Claude Code (it records `claude mcp add|remove` and touches no real config). Off by default
  * (nothing listens); the switch starts the server; "Add to Claude Code" runs `claude mcp add`
  * with the URL and the token; the token works, a wrong one, a browser Origin and the old token
- * after "Regenerate" do not; a write lands in the audit log as Claude (MCP); off closes it.
+ * after "Regenerate" do not; a write lands in the audit log as Claude (MCP); off closes it and
+ * revokes the token Claude Code holds.
  */
 
 
@@ -78,11 +79,10 @@ test.describe('Claude (MCP)', () => {
     await settings.mcpButton('Add to Claude Code').click()
     await expect(settings.mcpCard.getByText(/Added "huntgry" to Claude Code/)).toBeVisible()
     const mcpCalls = (await fakes.invocations()).filter((i) => i.mode === 'mcp')
-    expect(mcpCalls.map((c) => c.args!.slice(0, 2))).toEqual([
-      ['mcp', 'remove'],
-      ['mcp', 'add']
-    ])
-    const add = mcpCalls[1].args!
+    // Looked up first (no foreign "huntgry" is touched), tried as huntgry-pending, then registered as huntgry.
+    expect(mcpCalls.map((c) => `${c.args![1]} ${c.args![1] === 'add' ? c.args![6] : c.args![c.args!.length - 1]}`)).toEqual(['get huntgry', 'get huntgry-pending', 'add huntgry-pending', 'add huntgry', 'remove huntgry-pending'])
+    expect(await fakes.mcpRegistry()).toEqual({ huntgry: url() })
+    const add = mcpCalls.filter((c) => c.args![1] === 'add').at(-1)!.args!
     expect(add.slice(0, 8)).toEqual(['mcp', 'add', '--transport', 'http', '--scope', 'user', 'huntgry', url()])
     expect(add[8]).toBe('--header')
     const token = /^Authorization: Bearer ([A-Za-z0-9_-]{43})$/.exec(add[9])?.[1]
@@ -113,10 +113,26 @@ test.describe('Claude (MCP)', () => {
     await expect(settings.mcpCard.getByText('New token saved. Add Huntgry to Claude Code again.')).toBeVisible()
     expect(await post({ authorization: `Bearer ${token}` })).toBe(401)
 
-    // Off: nothing listens again.
+    // Re-added with the new token, it works again.
+    const latestToken = async () => /Bearer (\S+)$/.exec((await fakes.invocations()).filter((i) => i.mode === 'mcp' && i.args![1] === 'add').at(-1)!.args![9])![1]
+    await settings.mcpButton('Add to Claude Code').click()
+    await expect(settings.mcpCard.getByText(/Added "huntgry" to Claude Code/)).toBeVisible()
+    const second = await latestToken()
+    expect(second).not.toBe(token)
+    expect(await post({ authorization: `Bearer ${second}` })).toBe(200)
+    expect(await fakes.mcpRegistry()).toEqual({ huntgry: url() })
+
+    // Off: nothing listens, and the token Claude Code holds is revoked.
     await settings.mcpSwitch.click({ force: true })
     await expect(settings.mcpSwitch).not.toBeChecked()
     await expect(settings.mcpCard.getByText('Off', { exact: true })).toBeVisible()
+    await expect(settings.mcpCard.getByText(/the token was revoked/)).toBeVisible()
+    expect(await post({})).toBe('refused')
+    await settings.mcpSwitch.click({ force: true })
+    await expect(settings.mcpCard.getByText('Listening', { exact: true })).toBeVisible()
+    expect(await post({ authorization: `Bearer ${second}` })).toBe(401)
+    await settings.mcpSwitch.click({ force: true })
+    await expect(settings.mcpSwitch).not.toBeChecked()
     expect(await post({})).toBe('refused')
   })
 })

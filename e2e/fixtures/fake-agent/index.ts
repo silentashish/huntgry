@@ -158,6 +158,16 @@ export class FakeAgents {
       .map((l) => JSON.parse(l) as FakeAgentInvocation)
   }
 
+  /** What the fake `claude mcp` holds now (#193): server name → URL. */
+  async mcpRegistry(): Promise<Record<string, string>> {
+    try {
+      const raw = JSON.parse(await readFile(join(this.home, 'mcp-registry.json'), 'utf8')) as Record<string, { url: string }>
+      return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, v.url]))
+    } catch {
+      return {}
+    }
+  }
+
   /** The processes that ran a conversation (not `--version` or `auth status`), oldest first. */
   async runs(): Promise<FakeAgentInvocation[]> {
     return (await this.invocations()).filter((i) => i.mode === 'run')
