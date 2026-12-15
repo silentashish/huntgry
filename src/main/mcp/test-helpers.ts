@@ -54,7 +54,10 @@ export interface FakeDesktop {
  * Values a fill report may carry that must never reach Claude (#195): contact details, address,
  * sponsorship and EEO answers, a draft, a suggestion and a reason line holding the user's text.
  */
-export const PRIVATE_VALUES = ['ada@example.com', '+1 555 0100', '42 Fixture Street', 'Female', 'Requires H-1B sponsorship', 'My drafted motivation text', 'Suggested-Secret', 'hunter2'] as const
+export const PRIVATE_VALUES = ['ada@example.com', '+1 555 0100', '42 Fixture Street', 'Female', 'Requires H-1B sponsorship', 'My drafted motivation text', 'Suggested-Secret', 'hunter2', 'Lovelace', 'gh_ada_dom_id', 'Initech Labs'] as const
+
+/** The fake session's private terms, as `ApplyService.privateTerms` names them. */
+export const FIXTURE_TERMS = { profile: ['Ada Lovelace', 'ada@example.com', '+1 555 0100', '42 Fixture Street', 'Initech Labs'], answers: ['Female', 'Requires H-1B sponsorship', 'My drafted motivation text', 'Suggested-Secret'] }
 
 /** A fill report as a Greenhouse-like page would produce it, with private values on every kind of line. */
 export function fixtureReport(): FillReport {
@@ -75,7 +78,12 @@ export function fixtureReport(): FillReport {
       { key: null, label: 'Are you authorized to work in the US?', kind: 'select', required: true, outcome: 'unmatched', fieldId: 'f-auth', question: 'authorized to work', fact: 'workAuthorized', options: ['Yes', 'No'], suggestion: 'Suggested-Secret', suggestedBy: 'model' },
       { key: null, label: 'Veteran status', kind: 'radio', required: false, outcome: 'skipped-unsupported', fieldId: 'f-vet', question: 'veteran status', fact: 'veteranStatus', options: ['I am a protected veteran', 'I am not a protected veteran', 'I decline'] },
       { key: null, label: 'Create a password', kind: 'text', required: true, outcome: 'unmatched', fieldId: 'f-pass', question: 'create a password', value: 'hunter2' },
-      { key: 'coverLetter', label: 'Cover letter', kind: 'file', required: false, outcome: 'skipped-no-value', reason: 'No cover.pdf' }
+      { key: 'coverLetter', label: 'Cover letter', kind: 'file', required: false, outcome: 'skipped-no-value', reason: 'No cover.pdf' },
+      // Page text carrying the applicant's data: a dropdown's label naming its selection, an option quoting the
+      // address, a label naming the employer from the profile, a DOM id in the field id.
+      { key: null, label: 'Pronouns Female selected', kind: 'combobox', required: false, outcome: 'kept', value: 'Female', fieldId: 'gh_ada_dom_id', question: 'pronouns' },
+      { key: null, label: 'Mailing address', kind: 'radio', required: true, outcome: 'unmatched', fieldId: 'gh_ada_dom_id_2', question: 'mailing address', options: ['Use 42 Fixture Street', 'Enter another address'] },
+      { key: null, label: 'Do you still work at Initech Labs? Reach Ada Lovelace at lovelace@example.org', kind: 'text', required: false, outcome: 'unmatched', fieldId: 'f-still', question: 'still work at' }
     ]
   }
 }
@@ -113,10 +121,11 @@ function fakeApply(workspace: string, record: (name: string, args: unknown[]) =>
   state.service = {
     current: () => state.session,
     workspaceOf: (id) => (state.session && (id === undefined || id === state.session.id) ? state.sessionWorkspace : null),
-    start: async (applicationId) => {
-      log('apply.start', [applicationId])
+    privateTerms: (id) => (state.session?.id === id ? FIXTURE_TERMS : { profile: [], answers: [] }),
+    start: async (applicationId, ws) => {
+      log('apply.start', [applicationId, ws])
       n += 1
-      state.session = { id: `0000000${n}-0000-4000-8000-000000000000`.slice(-36), applicationId, title: 'Backend Engineer · Acme', tabId: 't1', applyUrl: 'https://boards.example.com/acme/jobs/1?token=abc', ats: 'greenhouse', status: 'filled', report: fixtureReport(), hasCover: false, message: 'Filled 6 fields. 2 required fields still need you. Review the form, then press the site’s Submit button yourself.', step: { kind: 'form', title: null } }
+      state.session = { id: `0000000${n}-0000-4000-8000-000000000000`.slice(-36), applicationId, title: 'Backend Engineer · Acme', tabId: 't1', applyUrl: 'https://boards.example.com/acme/jobs/1?token=abc', ats: 'greenhouse', status: 'filled', report: fixtureReport(), hasCover: false, message: 'Filling failed: the page said Lovelace is already registered', step: { kind: 'form', title: 'My Information — Ada Lovelace' } }
       state.sessionWorkspace = workspace
       return state.session
     },
@@ -124,8 +133,8 @@ function fakeApply(workspace: string, record: (name: string, args: unknown[]) =>
       log('apply.fill', [id])
       return require(id)
     },
-    answer: async (id, fieldId, value, remember) => {
-      log('apply.answer', [id, fieldId, value, remember])
+    answer: async (id, fieldId, value) => {
+      log('apply.answer', [id, fieldId, value])
       const s = require(id)
       const field = s.report?.fields.find((f) => f.fieldId === fieldId)
       if (!field?.question) throw new Error('That question is no longer on the page. Press Fill again.')
@@ -289,7 +298,7 @@ export async function fakeDesktop(opts: { openAudit?: (workspace: string) => Aud
       board: () => gateway.localBoard(MCP_CALLER),
       move: (target, status) => gateway.localMove(MCP_CALLER, target, status),
       open: (target) => gateway.localOpen(MCP_CALLER, target),
-      applyStatus: () => gateway.localApplyStatus(MCP_CALLER),
+      applyStatus: (question) => gateway.localApplyStatus(MCP_CALLER, question),
       apply: (action, args) => gateway.localApply(MCP_CALLER, action, args)
     },
     apply,

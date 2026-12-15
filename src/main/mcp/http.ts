@@ -139,7 +139,7 @@ function tracked(backend: McpBackend, inFlight: Set<Promise<unknown>>): McpBacke
     board: () => track(backend.board()),
     move: (target, status) => track(backend.move(target, status)),
     open: (target) => track(backend.open(target)),
-    applyStatus: () => track(backend.applyStatus()),
+    applyStatus: (question) => track(backend.applyStatus(question)),
     apply: (action, args) => track(backend.apply(action, args))
   }
 }

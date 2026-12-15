@@ -46,7 +46,7 @@ const backendFor = (gateway: Gateway): McpBackend => ({
   board: () => gateway.localBoard(MCP_CALLER),
   move: (target, status) => gateway.localMove(MCP_CALLER, target, status),
   open: (target) => gateway.localOpen(MCP_CALLER, target),
-  applyStatus: () => gateway.localApplyStatus(MCP_CALLER),
+  applyStatus: (question) => gateway.localApplyStatus(MCP_CALLER, question),
   apply: (action, args) => gateway.localApply(MCP_CALLER, action, args)
 })
 
