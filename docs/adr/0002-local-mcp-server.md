@@ -40,7 +40,11 @@ The owner's added scope (2026-12-14) adds the Board: Claude reads each job's Boa
 moves a card through `Gateway.localMove`, which asks the Board's own `moveFor` and runs the
 Board's own write (`applications:update-tracking` / `jobs:update`, now shared functions), audited
 as **Claude (MCP)**. `huntgry_open_job` focuses the window and sends one event that can only open a
-saved job's drawer or an application's Board card; it is not navigation.
+saved job's drawer or an application's Board card; it is not navigation. Only the app's shell
+window (never a hidden helper window) is focused and sent the request, and it answers what it did
+(opened, pending behind an unsaved-changes prompt, busy with one), so Claude never reports an open
+that did not happen. A Board move is planned again after its write-ahead entry and refused if the
+card changed meanwhile.
 
 This narrows ADR-0001's "nothing listens on the Mac" to the relay path. The MCP listener is a
 separate, opt-in exception on the loopback interface.
@@ -64,6 +68,10 @@ review decision or pipeline start reachable.
   live: that window is documented, and **Regenerate token** closes it.
 - A fixed port can be taken by another program; the card says so and the port can be changed in
   `settings.json`.
-- Shutdown drains admitted calls (up to 30 s) before the queue and runs stop, so a write that
-  passed its write-ahead audit entry completes with its outcome entry.
+- Shutdown refuses local writes at their commit boundary, drains admitted calls (up to 30 s), and
+  then waits, without a deadline, for writes past their write-ahead entry to record their outcome,
+  before the queue and runs stop. A service that never returns would hold quit; that is preferred
+  to stopping the queue under a half-recorded write.
+- Add to Claude Code replaces only registrations Huntgry recorded adding (per Claude account), and
+  needs a Claude Code that reads `mcp add-json` from stdin; otherwise the owner uses Copy command.
 - New MCP tools need a `LOCAL_COMMANDS` entry and a test change. That is deliberate.

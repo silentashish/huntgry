@@ -575,10 +575,16 @@ session. Huntgry serves an MCP server on `127.0.0.1` only, protected by a token,
 until you turn it on.
 
 1. Settings → **Claude (MCP)** → turn on **Enable the MCP server**.
-2. Click **Add to Claude Code**. It runs `claude mcp add --transport http --scope user huntgry
-   http://127.0.0.1:39193/mcp --header "Authorization: Bearer …"` for you. If Huntgry cannot find
-   Claude Code, use **Copy command** and run it in a terminal **on this Mac**: the URL is
-   `127.0.0.1`, so it only reaches Huntgry on the same machine.
+2. Click **Add to Claude Code**. It registers `huntgry` (user scope, `http://127.0.0.1:39193/mcp`)
+   with `claude mcp add-json … -`, handing Claude Code the token on stdin so it never shows in the
+   process list. That needs a Claude Code recent enough to read `mcp add-json` from stdin; on an
+   older one the button says so (update with `claude update`). It replaces only a registration
+   Huntgry made itself and leaves any other `huntgry` entry alone. Without Claude Code here, or
+   with an older one, use **Copy command**: it copies
+   `claude mcp add --transport http --scope user huntgry http://127.0.0.1:39193/mcp --header
+   "Authorization: Bearer …"`, to run in a terminal **on this Mac** (the URL is `127.0.0.1`, so it
+   only reaches Huntgry on the same machine; start the line with a space to keep it out of shell
+   history).
 3. Start a new Claude Code session; `/mcp` (or `claude mcp list`) shows `huntgry` connected.
 
 Claude can read your jobs (with each one's Board status, applied date and match score), the
