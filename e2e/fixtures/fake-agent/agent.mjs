@@ -39,7 +39,7 @@
 // drafts "interests you" questions only. The marker records `mode: 'oneshot'` and the prompt.
 //
 // Every spawn appends a line to `$FAKE_AGENT_HOME/invocations.jsonl` (the marker the tests
-// read): `{ agent, mode: 'version' | 'auth' | 'run' | 'oneshot', pid, cwd, args, resume, at }`, then
+// read): `{ agent, mode: 'version' | 'auth' | 'mcp' | 'run' | 'oneshot', pid, cwd, args, resume, at }`, then
 // `{ event: 'turn-start' | 'turn-end', pid, turn, at }` around each turn of a run.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -93,6 +93,21 @@ if (agent === 'claude' && args[0] === 'auth' && args[1] === 'status') {
   process.stdout.write(
     `${JSON.stringify({ loggedIn: true, email: 'fake@example.com', authMethod: 'claude.ai', subscriptionType: 'max' })}\n`
   )
+  process.exit(0)
+}
+
+// `claude mcp add|remove …` (Settings → Claude (MCP), #193): recorded, never touches a real Claude config.
+// `remove` of a name never added fails like the real CLI does.
+if (agent === 'claude' && args[0] === 'mcp') {
+  mark({ mode: 'mcp', args })
+  if (args[1] === 'remove') {
+    process.stderr.write(`No MCP server found with name: ${args[args.length - 1]}\n`)
+    process.exit(1)
+  }
+  if (args[1] === 'add') {
+    process.stdout.write(`Added HTTP MCP server ${args[6]} with URL: ${args[7]} to user config\n`)
+    process.exit(0)
+  }
   process.exit(0)
 }
 

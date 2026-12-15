@@ -12,6 +12,7 @@ export type SettingsSection =
   | 'Skill dependencies'
   | 'Jobright'
   | 'Remote control'
+  | 'Claude (MCP)'
   | 'Appearance'
   | 'About'
 
@@ -73,6 +74,21 @@ export class SettingsPage {
   /** The Jobright card's status pill: "Connected" or "Not connected". */
   jobrightStatus(status: 'Connected' | 'Not connected'): Locator {
     return this.page.getByText(status, { exact: true })
+  }
+
+  /** Settings → Claude (MCP) (#193): the card's switch. */
+  get mcpSwitch(): Locator {
+    return this.page.getByRole('switch', { name: 'Enable the MCP server' })
+  }
+
+  /** The Claude (MCP) card's buttons. */
+  mcpButton(name: 'Add to Claude Code' | 'Copy command' | 'Regenerate token' | 'Regenerate' | 'Cancel'): Locator {
+    return this.page.locator(`#settings-claude-mcp`).getByRole('button', { name, exact: true })
+  }
+
+  /** The Claude (MCP) card itself (its section wrapper). */
+  get mcpCard(): Locator {
+    return this.page.locator('#settings-claude-mcp')
   }
 
   /** System / Light / Dark in the Appearance card. */

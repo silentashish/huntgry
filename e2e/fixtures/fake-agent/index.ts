@@ -49,8 +49,8 @@ export interface FakeAgentInvocation {
   pid: number
   /** Epoch ms. */
   at: number
-  mode?: 'version' | 'auth' | 'run' | 'oneshot'
-  /** `run` and `oneshot`. */
+  mode?: 'version' | 'auth' | 'mcp' | 'run' | 'oneshot'
+  /** `run`, `oneshot` and `mcp`. */
   args?: string[]
   /** `oneshot` only: the prompt it was given (stdin, or agy's `--print=` value). */
   prompt?: string

@@ -1,0 +1,122 @@
+import { readFile, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { join } from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { expect, test, type Preparer } from '../fixtures/app'
+import { fakeAgents, installFakeAgents } from '../fixtures/fake-agent'
+import { SettingsPage } from '../pages/settings'
+import { Shell } from '../pages/shell'
+
+/**
+ * Settings → Claude (MCP) (#193) in the built app, with the scripted `claude` standing in for
+ * Claude Code (it records `claude mcp add|remove` and touches no real config). Off by default
+ * (nothing listens); the switch starts the server; "Add to Claude Code" runs `claude mcp add`
+ * with the URL and the token; the token works, a wrong one, a browser Origin and the old token
+ * after "Regenerate" do not; a write lands in the audit log as Claude (MCP); off closes it.
+ */
+
+
+/** A free loopback port for this test's server (the app's default port may be busy on a dev machine). */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = createServer()
+    s.once('error', reject)
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address() as { port: number }
+      s.close(() => resolve(port))
+    })
+  })
+}
+
+let port = 0
+
+const withMcpPort: Preparer = {
+  prepare: async ({ sandbox }) => {
+    port = await freePort()
+    const file = join(sandbox.userData, 'settings.json')
+    const settings = JSON.parse(await readFile(file, 'utf8').catch(() => '{}')) as Record<string, unknown>
+    await writeFile(file, JSON.stringify({ ...settings, mcp: { port } }, null, 2))
+    return installFakeAgents(sandbox)
+  }
+}
+
+const url = () => `http://127.0.0.1:${port}/mcp`
+const INIT = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '1' } } })
+
+/** A POST initialize with these headers: the HTTP status, or `refused` when nothing listens. */
+async function post(headers: Record<string, string>): Promise<number | 'refused'> {
+  try {
+    const res = await fetch(url(), { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers }, body: INIT })
+    return res.status
+  } catch {
+    return 'refused'
+  }
+}
+
+test.describe('Claude (MCP)', () => {
+  test.use({ workspace: 'demo', prepare: withMcpPort })
+
+  test('off by default; on, Add to Claude Code registers it; token, Origin and regenerate guard it; off closes it', async ({ app }) => {
+    const fakes = fakeAgents(app)
+    await new Shell(app.window).goTo('settings')
+    const settings = new SettingsPage(app.window)
+    await settings.sectionLink('Claude (MCP)').click()
+    await expect(settings.cardHeading('Claude (MCP)')).toBeInViewport()
+
+    // Off: the switch is off and nothing listens.
+    await expect(settings.mcpSwitch).not.toBeChecked()
+    await expect(settings.mcpButton('Add to Claude Code')).toBeDisabled()
+    expect(await post({})).toBe('refused')
+
+    await settings.mcpSwitch.click({ force: true })
+    await expect(settings.mcpSwitch).toBeChecked()
+    await expect(settings.mcpCard.getByText('Listening', { exact: true })).toBeVisible()
+    await expect(settings.mcpCard.getByText(url(), { exact: true })).toBeVisible()
+    await expect(settings.mcpCard.getByText(/Bearer ••••••••/)).toBeVisible()
+
+    await settings.mcpButton('Add to Claude Code').click()
+    await expect(settings.mcpCard.getByText(/Added "huntgry" to Claude Code/)).toBeVisible()
+    const mcpCalls = (await fakes.invocations()).filter((i) => i.mode === 'mcp')
+    expect(mcpCalls.map((c) => c.args!.slice(0, 2))).toEqual([
+      ['mcp', 'remove'],
+      ['mcp', 'add']
+    ])
+    const add = mcpCalls[1].args!
+    expect(add.slice(0, 8)).toEqual(['mcp', 'add', '--transport', 'http', '--scope', 'user', 'huntgry', url()])
+    expect(add[8]).toBe('--header')
+    const token = /^Authorization: Bearer ([A-Za-z0-9_-]{43})$/.exec(add[9])?.[1]
+    expect(token).toBeTruthy()
+    // The page never got the token.
+    expect(await app.window.content()).not.toContain(token!)
+
+    // The guards, from outside the app.
+    expect(await post({ authorization: `Bearer ${token}` })).toBe(200)
+    expect(await post({})).toBe(401)
+    expect(await post({ authorization: 'Bearer wrong' })).toBe(401)
+    expect(await post({ authorization: `Bearer ${token}`, origin: 'https://evil.example.com' })).toBe(403)
+
+    // Claude's side: the SDK client lists the tools and pauses the queue, which the audit log records as Claude (MCP).
+    const client = new Client({ name: 'e2e', version: '1' })
+    await client.connect(new StreamableHTTPClientTransport(new URL(url()), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }))
+    expect((await client.listTools()).tools.map((t) => t.name)).toContain('huntgry_tailor_job')
+    const paused = await client.callTool({ name: 'huntgry_queue_pause', arguments: {} })
+    expect(paused.isError).toBeFalsy()
+    await client.close()
+    const audit = (await readFile(join(app.workspace!, '.huntgry', 'remote-audit.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>)
+    expect(audit.filter((l) => !l.started).map((l) => [l.deviceId, l.name, l.ok])).toEqual([['claude-mcp', 'queue.setPaused', true]])
+    expect(JSON.stringify(audit)).not.toContain(token!)
+
+    // Regenerate: asks first, then the old token is refused.
+    await settings.mcpButton('Regenerate token').click()
+    await settings.mcpButton('Regenerate').click()
+    await expect(settings.mcpCard.getByText('New token saved. Add Huntgry to Claude Code again.')).toBeVisible()
+    expect(await post({ authorization: `Bearer ${token}` })).toBe(401)
+
+    // Off: nothing listens again.
+    await settings.mcpSwitch.click({ force: true })
+    await expect(settings.mcpSwitch).not.toBeChecked()
+    await expect(settings.mcpCard.getByText('Off', { exact: true })).toBeVisible()
+    expect(await post({})).toBe('refused')
+  })
+})
