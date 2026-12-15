@@ -76,7 +76,7 @@ export function ClaudeMcpCard() {
               <MonoLabel tone="secondary">URL</MonoLabel>
               <Code>{state.url}</Code>
             </Group>
-            <Code block aria-label="Claude Code command" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+            <Code block aria-label="Claude Code command" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
               {state.maskedCommand}
             </Code>
             <Group gap="xs">
