@@ -141,7 +141,7 @@ export function ClaudeMcpCard() {
             </Group>
             {!state.claudeFound && (
               <Text size="xs" c="dimmed">
-                Claude Code was not found on this Mac: copy the command and run it where Claude Code is installed.
+                Claude Code was not found on this Mac: copy the command and run it in a terminal on this Mac (the URL only reaches Huntgry here).
               </Text>
             )}
             <Text size="xs" c="dimmed">

@@ -576,8 +576,9 @@ until you turn it on.
 
 1. Settings → **Claude (MCP)** → turn on **Enable the MCP server**.
 2. Click **Add to Claude Code**. It runs `claude mcp add --transport http --scope user huntgry
-   http://127.0.0.1:39193/mcp --header "Authorization: Bearer …"` for you. Without Claude Code on
-   this Mac, use **Copy command** and run it where Claude Code is installed.
+   http://127.0.0.1:39193/mcp --header "Authorization: Bearer …"` for you. If Huntgry cannot find
+   Claude Code, use **Copy command** and run it in a terminal **on this Mac**: the URL is
+   `127.0.0.1`, so it only reaches Huntgry on the same machine.
 3. Start a new Claude Code session; `/mcp` (or `claude mcp list`) shows `huntgry` connected.
 
 Claude can read your jobs, runs, queue and results waiting for review, add a job by URL, queue
