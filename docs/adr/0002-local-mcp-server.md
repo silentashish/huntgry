@@ -52,8 +52,11 @@ button's own service through a pinned adapter (`mcp/apply-service.ts`), audited 
 (MCP)** (the answer's text is never written), rate-limited (one start every 10 s, one fill or
 answer every 2 s per session, 30 a minute) and bound to the workspace the call checked: a session
 that started in another workspace is neither shown nor touched. `huntgry_apply_status` returns a
-projection (`remote/apply-view.ts`): field labels, filled / needs-answer / skipped, and the options
-of open questions, never a value. The adapter has no `remember`; submitting, signing in or typing
+projection (`remote/apply-view.ts`): field labels (the app's own for filled fields, page text
+redacted against the applicant's data), filled / needs-answer / skipped, opaque question
+references and the options of choices, never a value. By the owner's decision Claude's refill is
+the Fill button's manual fill and Claude may answer any listed question, filled ones included, so
+forms are filled completely; what Claude's actions learn is kept in the session, never saved. The adapter has no `remember`; submitting, signing in or typing
 a credential, saved facts and answers, the AI-answer and pick settings, Automation's `prepare` and
 navigating the browser are not reachable. A start shows the Browser page through the same
 one-purpose open request, which gains an `apply` shape carrying no address. See
