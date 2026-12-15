@@ -585,8 +585,8 @@ Claude can read your jobs, runs, queue and results waiting for review, add a job
 tailoring, pause or resume the queue and answer a run that asked a question. Approving,
 re-running or discarding a result and starting the unattended pipeline stay in the app and on
 your phone, and Huntgry never submits an application. Every change Claude makes is in Settings →
-Remote control → Audit log as **Claude (MCP)**. **Regenerate token** revokes every registered
-copy; click **Add to Claude Code** again afterwards. Design:
+Remote control → Audit log as **Claude (MCP)**. **Regenerate token**, and turning the server
+off, revoke every registered copy; click **Add to Claude Code** again afterwards. Design:
 [docs/changes/193-mcp-server.md](docs/changes/193-mcp-server.md),
 [ADR-0002](docs/adr/0002-local-mcp-server.md).
 

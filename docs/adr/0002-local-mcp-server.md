@@ -48,9 +48,16 @@ review decision or pipeline start reachable.
 
 ## Consequences
 
-- A local process that can read the user's Claude config (where `claude mcp add` stores the token)
+- A local process that can read the user's Claude config (where Claude Code stores the header)
   can call Huntgry. That is the same trust boundary as Claude Code itself; **Regenerate token**
-  revokes it.
+  revokes it. The button passes the token to `claude` on stdin, never as an argument; the copy
+  fallback can leave it on the clipboard and in shell history (documented).
+- Claude Code cannot tell which program answers on the loopback port. Turning the server off
+  revokes the token, so a program holding the port then only receives a dead token. While the
+  app is not running, or the port is taken by another program, the registered token is still
+  live: that window is documented, and **Regenerate token** closes it.
 - A fixed port can be taken by another program; the card says so and the port can be changed in
   `settings.json`.
+- Shutdown drains admitted calls (up to 30 s) before the queue and runs stop, so a write that
+  passed its write-ahead audit entry completes with its outcome entry.
 - New MCP tools need a `LOCAL_COMMANDS` entry and a test change. That is deliberate.

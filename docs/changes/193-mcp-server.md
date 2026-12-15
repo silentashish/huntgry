@@ -18,14 +18,15 @@ with business logic of its own.
 
 | Area | Files | Why |
 | --- | --- | --- |
-| Gateway: local callers | `src/main/remote/gateway.ts`, `audit.ts`, `state.ts` | `Gateway.local(caller, name, args)` runs one command for a caller on this Mac. It runs the package guard (`requireCommand`), a closed allow-list (`LOCAL_COMMANDS`), the per-caller rate limits a phone gets, the same `dispatch` (`requireRunId`, `requireItemId`, `requireEnqueueInput`, `assertPublicUrl`, `MAX_TEXT`), and the audit log's write-ahead and outcome entries for writes. The caller is written as `deviceId: "claude-mcp"`, `sid: "local"`, with no `seq` (a local caller has no envelope counter, so `AuditStart.seq` became optional). Settings → Remote control → Audit log names it **Claude (MCP)**, and the column header changed from "Phone" to "From". A validator's own message ("Invalid job id.") is returned through `safeText`, as `desktopCall` already does, and not hidden behind the generic phone message. `localJobs` serves job lookups as a rate-limited read. |
-| MCP tools | `src/main/mcp/tools.ts` | 13 tools, each a thin mapping onto one allow-listed command. Each tool returns compact text plus `structuredContent` (the phone's projections, never a path or `params`). Annotations: reads are `readOnlyHint`, `idempotentHint`, not open-world. `huntgry_add_job_by_url`, `huntgry_tailor_job` and `huntgry_reply_to_run` are open-world (they fetch the web or run an agent). Pause and resume are idempotent. None is destructive. Errors come back as tool results with `isError: true` and the message the app shows. |
-| MCP HTTP server | `src/main/mcp/http.ts` | Streamable HTTP via `@modelcontextprotocol/sdk`, stateless (a new `McpServer` and transport for each POST, JSON answers, no sessions or SSE), bound to `127.0.0.1` at `/mcp`. Checks run in this order: path, loopback `Host`, no `Origin` and no `Sec-Fetch-Site`, bearer token (constant-time comparison of SHA-256 digests, read on every request), POST only, body at most 256 KiB and valid JSON. Electron-free, so tests start it on an ephemeral port. |
-| Token, switch, Claude Code | `src/main/mcp/token.ts`, `settings.ts`, `claude.ts`, `ipc.ts` | The token is 32 random bytes (base64url), encrypted with `safeStorage` in `userData/mcp/token.json` (mode 0600), and replaced by **Regenerate token**. `settings.json` gains `mcp: { enabled, port }`: off by default, port 39193. **Add to Claude Code** runs `claude mcp remove --scope user huntgry` (ignored when absent) and then `claude mcp add --transport http --scope user huntgry <url> --header "Authorization: Bearer <token>"`. Both run through `execFile` with no shell, use the `claude` that `findClaude` finds, and run on the account chosen in Settings → Agents. Output is scrubbed of the token. **Copy command** writes the full command to the clipboard from main. |
-| Lifecycle | `src/main/index.ts`, `src/main/ipc.ts`, `src/main/remote/ipc.ts` | `startMcp()` after `startRemote()`. `remoteGateway()` hands the MCP layer the app's one `Gateway`, so the rate limits and the audit log are shared with the phone. On quit the listener closes first, before the pipeline, the queue and the runs stop. |
+| Gateway: local callers | `src/main/remote/gateway.ts`, `audit.ts`, `state.ts` | `Gateway.local(caller, name, args)` runs one command for a caller on this Mac. It runs the package guard (`requireCommand`), a closed allow-list (`LOCAL_COMMANDS`), the per-caller rate limits a phone gets, the same `dispatch` (`requireRunId`, `requireItemId`, `requireEnqueueInput`, `assertPublicUrl`, `MAX_TEXT`), and the audit log's write-ahead and outcome entries for writes. The caller is written as `deviceId: "claude-mcp"`, `sid: "local"`, with no `seq` (a local caller has no envelope counter, so `AuditStart.seq` became optional). Settings → Remote control → Audit log names it **Claude (MCP)**, and the column header changed from "Phone" to "From". A validator's own message ("Invalid job id.") is returned through `safeText`, as `desktopCall` already does, and not hidden behind the generic phone message. `localJobs` and `localJob` serve job lookups as rate-limited reads under the same audit policy (an unknown id or a rate-limited read is an audited refusal). `jobs.addUrl` from a local caller is admitted one fetch at a time and at most 6 a minute, because the desktop's posting loader is serial. If the outcome entry cannot be written after a command ran, Claude is told the command ran and to check the app before retrying (a failed write-ahead entry still means "not run"). `run.reply` tells a local caller whether the answer was delivered or held for a free queue slot. Local entries (no `seq`) stay in the JSONL but out of the bounded phone redelivery index, so they never evict a phone's stored result. |
+| MCP tools | `src/main/mcp/tools.ts` | 13 tools, each a thin mapping onto one allow-listed command. Each tool returns compact text plus `structuredContent` (the phone's projections, never a path or `params`). Annotations: reads are `readOnlyHint`, `idempotentHint`, not open-world. `huntgry_add_job_by_url`, `huntgry_tailor_job` and `huntgry_reply_to_run` are open-world (they fetch the web or run an agent). Pause and resume are idempotent; add by URL is not (each call fetches the posting again and merges fresh data). None is destructive. `huntgry_reply_to_run` says "Reply queued" when the queue holds the answer for a free slot. Errors come back as tool results with `isError: true` and the message the app shows. |
+| MCP HTTP server | `src/main/mcp/http.ts` | Streamable HTTP via `@modelcontextprotocol/sdk`, stateless (a new `McpServer` and transport for each POST, JSON answers, no sessions or SSE), bound to `127.0.0.1` at `/mcp`. Checks run in this order: path, loopback `Host`, no `Origin` and no `Sec-Fetch-Site`, bearer token (constant-time comparison of SHA-256 digests, read on every request), POST only, body at most 256 KiB and valid JSON, then the token again once the whole body arrived (only then is a call admitted). At most 8 requests at once (503 beyond) over at most 32 sockets; refusals close their connection and are logged once per reason per 10 s. `close()` stops admitting and waits up to 30 s for admitted tool calls to settle through their audit outcome before it cuts the sockets. Electron-free, so tests start it on an ephemeral port. |
+| Token, switch, Claude Code | `src/main/mcp/token.ts`, `settings.ts`, `claude.ts`, `ipc.ts` | The token is 32 random bytes (base64url), encrypted with `safeStorage` in `userData/mcp/token.json` (mode 0600), and replaced by **Regenerate token**. `settings.json` gains `mcp: { enabled, port }`: off by default, port 39193. **Add to Claude Code** first looks the name up (`claude mcp get huntgry`, and `huntgry-pending`) and leaves an entry Huntgry did not make alone (user scope, loopback `/mcp` URL = Huntgry's). It registers as `huntgry-pending` first, then replaces Huntgry's own `huntgry` and removes the pending entry, so a failed add never costs a working registration. Registration uses `claude mcp add-json --scope user <name> -` with the JSON (token included) on stdin, so the token is never in a process argument. Every call runs through `execFile` with no shell, uses the `claude` that `findClaude` finds, and runs on the account chosen in Settings → Agents. Output is scrubbed of the token. **Copy command** writes the documented `claude mcp add … --header …` form to the clipboard from main. **Turning the switch off revokes the token** (a new one is minted), so the registration Claude Code keeps stops working until it is added again. `settings.json` writes are serialized (`updateSettings`), and the switch's write and the listener change are one queued step. |
+| Lifecycle | `src/main/index.ts`, `src/main/ipc.ts`, `src/main/remote/ipc.ts` | `startMcp()` after `startRemote()`. `remoteGateway()` hands the MCP layer the app's one `Gateway`, so the rate limits and the audit log are shared with the phone. On quit the listener closes first and drains admitted calls, before the pipeline, the queue and the runs stop. |
 | Settings card | `src/renderer/src/pages/settings/ClaudeMcpCard.tsx`, `SectionNav.tsx`, `index.tsx`, `src/shared/mcp-types.ts`, `src/preload/mcp.ts` | A **Claude (MCP)** section with a status pill (Off / Listening / Not running), the switch, the URL, the command with the token masked, **Add to Claude Code**, **Copy command** and **Regenerate token** (with a confirm step). The token never crosses IPC. |
 | Dependencies | `package.json`, both lockfiles | `@modelcontextprotocol/sdk` ^1.32.2 and `zod` ^4. |
-| E2E fixture | `e2e/fixtures/fake-agent/agent.mjs`, `index.ts`, `e2e/pages/settings.ts` | The scripted `claude` records `claude mcp add|remove` (`mode: 'mcp'`) and never touches a real config. |
+| E2E fixture | `e2e/fixtures/fake-agent/agent.mjs`, `index.ts`, `e2e/pages/settings.ts` | The scripted `claude` keeps an MCP registry under the sandbox (`get`, `add`, `add-json` from stdin, `remove`, with the real CLI's wording and failures) and never touches a real config. |
+| Settings writes | `src/main/workspace/settings.ts` | `updateSettings(file, fn)`: read, merge and write one at a time per file, each through its own temp file; `saveSettings` uses it. |
 
 ### Tools (v1)
 
@@ -90,7 +91,13 @@ sequenceDiagram
   just the tool list.
 - **Successful reads are not audited, writes and refusals are.** The phone's reads are audited.
   Claude reads often, and the audit view in Settings shows 200 rows, which would bury the phone's
-  commands. Reads are still rate-limited (30 a minute).
+  commands. Reads are still rate-limited (30 a minute). Refused job lookups (unknown id, rate
+  limit) are audited like refused commands.
+- **Turning the server off revokes the token.** The registration in Claude Code is a fixed
+  loopback URL that stays configured while Huntgry is off. Revoking on off means a program that
+  takes the port meanwhile only ever sees a dead token. The cost: after turning it back on, click
+  **Add to Claude Code** again. A quit does not revoke (that would force a re-add on every
+  launch); see the security model.
 - **The same rate limits as a phone.** One costly command every 10 s, one reply every 2 s per run,
   30 reads a minute. They are keyed by caller, so Claude and a phone do not share one budget.
 - **A fixed port (39193).** The URL Claude Code registered stays valid across restarts. A port in
@@ -109,10 +116,30 @@ sequenceDiagram
 - **DNS rebinding and browsers:** `Host` must be `127.0.0.1:<port>` or `localhost:<port>`. Any
   `Origin` or `Sec-Fetch-Site` header (which browsers send) is refused, even with the right token.
   `Sec-Fetch-Mode` alone is allowed: Node's fetch, which Claude Code and the SDK use, sends it.
-- **Size and time:** 256 KiB per request, 10 s for headers, 30 s for a request.
+- **Size, time and load:** 256 KiB per request, 10 s for headers (checked every second), 30 s for
+  a request, at most 8 requests at once and 32 sockets; refusals close their connection and are
+  logged once per reason per 10 s.
+- **Admission and shutdown:** a call is admitted once its whole body arrived and the token still
+  matches. On quit or when the switch goes off, admission stops and admitted calls settle through
+  their audit outcome (up to 30 s) before the queue and the runs stop.
 - **Secrets:** the token is never logged, never written to the audit log, never shown in an error,
-  and never crosses IPC. The card shows it masked, and **Copy command** writes it to the clipboard
-  from main. `claude` output is scrubbed before it is shown.
+  and never crosses IPC. The card shows it masked. **Add to Claude Code** hands it to `claude` on
+  stdin (`mcp add-json … -`), never as an argument. `claude` output is scrubbed before it is shown.
+- **Where the token still is, in plain text:**
+  - Claude Code's own config (`~/.claude.json`, or the chosen account's folder). That is where
+    Claude Code keeps every MCP header. Anything that can read your home folder can read it, just
+    as it can read Claude Code's own credentials. **Regenerate token** revokes it.
+  - The **Copy command** fallback. The command is on the clipboard, which clipboard managers and
+    apps you allow can read. Once run in a terminal, it is in the shell history and, while
+    `claude` runs, in the process list. Prefer **Add to Claude Code**. If you paste the command,
+    start it with a space (zsh `HIST_IGNORE_SPACE`, bash `HISTCONTROL=ignorespace`) or delete the
+    history line, and regenerate the token if it leaked.
+- **Server identity:** Claude Code cannot authenticate which local program answers on
+  `127.0.0.1:39193`. While Huntgry holds the port, another program cannot bind it. While Huntgry
+  is turned off the token is already revoked. Two windows remain open: while the app is not
+  running (quit, crash) and after a failed bind ("Not running" on the card), a program that takes
+  the port receives the still-valid token from Claude Code. If the card says the port is in use,
+  find what holds it and regenerate the token.
 - **What Claude can do:** only `LOCAL_COMMANDS`, through the same validators as the phone. Huntgry
   still never submits an application.
 - **Untrusted text:** job descriptions are text from job boards. `huntgry_get_job` wraps them in
@@ -134,12 +161,16 @@ npx electron-vite build && npx playwright test -c e2e/playwright.config.ts e2e/t
   413, 400, 404), then the SDK client over Streamable HTTP on an ephemeral port. A write lands in
   the audit log and the token does not. Regenerating locks the old token out, and a closed
   server refuses connections.
-- `token.test.ts`, `claude.test.ts`, `settings.test.ts`: the token at rest, the exact
-  `claude mcp` arguments and scrubbing, the switch's defaults.
+- `token.test.ts`, `claude.test.ts`, `settings.test.ts`: the token at rest; the exact
+  `claude mcp` arguments, the token only on stdin, a foreign `huntgry` left alone, a failed add
+  keeping a working registration; the switch's defaults and concurrent Settings writes.
+- `http.test.ts` also covers a rotation while the body arrives, the concurrency budget, sampled
+  refusal logs, and `close()` waiting for a write paused between its audit entry and its service
+  call (and giving up after `drainMs`).
 - `ClaudeMcpCard.test.tsx` and `e2e/tests/settings-mcp.spec.ts`: off by default with nothing
   listening; on, **Add to Claude Code** runs `claude mcp remove` then `claude mcp add` with the
-  URL and token; the token works and the guards hold from outside the app; a write is audited;
-  **Regenerate** and off.
+  URL and token on stdin; the token works and the guards hold from outside the app; a write is
+  audited; **Regenerate** locks the old token out; off closes the listener and revokes the token.
 
 By hand: Settings → **Claude (MCP)** → turn it on → **Add to Claude Code** → in a new Claude Code
 session run `/mcp` or `claude mcp list` (it shows `huntgry … ✔ Connected`), and ask "what's on my
