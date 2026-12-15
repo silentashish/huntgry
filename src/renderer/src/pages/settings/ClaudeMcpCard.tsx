@@ -69,7 +69,11 @@ export function ClaudeMcpCard() {
               disabled={busy}
               onChange={(e) => {
                 const on = e.currentTarget.checked
-                void run(async () => setState(await api.mcp.setEnabled(on)))
+                void run(async () => {
+                  setState(await api.mcp.setEnabled(on))
+                  // Off revokes the token (main): the registration in Claude Code stops working.
+                  if (!on) setNotice('Turned off, and the token was revoked. After turning it back on, add Huntgry to Claude Code again.')
+                })
               }}
             />
             <Group gap="xs" wrap="nowrap">

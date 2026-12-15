@@ -50,9 +50,15 @@ async function stopServer(): Promise<void> {
   await running?.close()
 }
 
-/** Starts or stops the listener to match the saved switch. Never rejects: a failure is kept for Settings. */
-function apply(): Promise<void> {
+/**
+ * Starts or stops the listener to match the saved switch, after `change` (the switch's own
+ * write, a token revocation) when given: the change and the reconciliation are one step in one
+ * queue, so two flips in a row cannot interleave. Never rejects for a start failure: that is
+ * kept for Settings. A failing `change` rejects (nothing else ran).
+ */
+function apply(change?: () => Promise<void>): Promise<void> {
   const run = async () => {
+    await change?.()
     const settings = await readMcpSettings(settingsFile())
     if (!settings.enabled) {
       await stopServer()
@@ -72,8 +78,25 @@ function apply(): Promise<void> {
       console.error('[mcp] could not start:', lastError)
     }
   }
-  applying = applying.then(run, run)
-  return applying
+  const next = applying.then(run, run)
+  applying = next.catch(() => undefined)
+  return next
+}
+
+/**
+ * Turning the server off revokes the token: Claude Code keeps its registration (a fixed
+ * loopback URL), and while Huntgry does not hold the port any local program could take it and
+ * receive the bearer Claude Code sends. A new token is minted now, so the one Claude Code holds
+ * is worthless; turning the server on again means adding it to Claude Code again.
+ */
+async function revokeToken(): Promise<void> {
+  if ((await tokenStore().read()).status === 'none') return
+  try {
+    await tokenStore().rotate()
+  } catch (err) {
+    // The listener is closed either way; Settings shows the switch off.
+    console.error('[mcp] could not revoke the token:', err instanceof Error ? err.message : err)
+  }
 }
 
 async function currentState(): Promise<McpState> {
@@ -116,8 +139,16 @@ const exec: Exec = async (file, args) => {
 const api: McpApi = {
   state: currentState,
   setEnabled: async (enabled) => {
-    await setMcpEnabled(settingsFile(), requireBoolean(enabled))
-    await apply()
+    const on = requireBoolean(enabled)
+    await apply(async () => {
+      await setMcpEnabled(settingsFile(), on)
+      // Off: the listener closes in this same step, then the token Claude Code holds is revoked.
+      if (!on) {
+        await stopServer()
+        token = null
+        await revokeToken()
+      }
+    })
     return currentState()
   },
   regenerateToken: async () => {
@@ -144,7 +175,7 @@ export function startMcp(): Promise<void> {
 
 /** Closes the listener (quit), before the queue and runs stop. */
 export async function stopMcp(): Promise<void> {
-  await applying.catch(() => undefined)
+  await applying
   await stopServer()
 }
 

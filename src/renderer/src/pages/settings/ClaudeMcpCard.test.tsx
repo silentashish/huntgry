@@ -82,6 +82,9 @@ describe('ClaudeMcpCard', () => {
     await act(async () => button('Add to Claude Code').click())
     expect(mcp.addToClaudeCode).toHaveBeenCalledTimes(1)
     expect(container.textContent).toContain('Added "huntgry" to Claude Code for your user.')
+    await act(async () => toggle().click())
+    expect(mcp.setEnabled).toHaveBeenLastCalledWith(false)
+    expect(container.textContent).toContain('Turned off, and the token was revoked. After turning it back on, add Huntgry to Claude Code again.')
   })
 
   it('shows a failed add as an error and offers Copy command', async () => {
