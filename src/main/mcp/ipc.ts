@@ -40,7 +40,8 @@ let applying: Promise<void> = Promise.resolve()
 
 const backendFor = (gateway: Gateway): McpBackend => ({
   command: (name, args) => gateway.local(MCP_CALLER, name, args),
-  jobs: () => gateway.localJobs(MCP_CALLER)
+  jobs: () => gateway.localJobs(MCP_CALLER),
+  job: (id) => gateway.localJob(MCP_CALLER, id)
 })
 
 async function stopServer(): Promise<void> {

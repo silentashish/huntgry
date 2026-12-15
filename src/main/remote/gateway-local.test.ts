@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { AuditLog, auditFile, type AuditFinish, type AuditStart } from './audit'
 import { ProtocolError, REMOTE_COMMAND_NAMES } from '@shared/remote'
 import { fakeDesktop, RUN_ID, type FakeDesktop } from '../mcp/test-helpers'
 import { LOCAL_COMMANDS, MCP_CALLER } from './gateway'
@@ -129,7 +130,7 @@ describe('Gateway.local: writes', () => {
 
   it('replies to a waiting run once per 2 s per run, with the desktop reply rules', async () => {
     expect((await refusal(local('run.reply', { runId: RUN_ID, text: '' }))).message).toBe('text must not be empty.')
-    expect(await local('run.reply', { runId: RUN_ID, text: 'Berlin' })).toMatchObject({ id: RUN_ID, status: 'running' })
+    expect(await local('run.reply', { runId: RUN_ID, text: 'Berlin' })).toMatchObject({ run: { id: RUN_ID, status: 'running' }, held: false })
     expect((await refusal(local('run.reply', { runId: RUN_ID, text: 'Again' }))).message).toBe('One reply every 2 s per run.')
     expect(d.calls.filter((c) => c === 'runs.reply')).toHaveLength(1)
   })
@@ -142,5 +143,95 @@ describe('Gateway.local: writes', () => {
     expect(err.message).toBe('The workspace open on the Mac changed; this command was not run.')
     const lines = await d.auditLines()
     expect(lines.map((l) => (l.started ? 'started' : l.ok ? 'ok' : 'failed'))).toEqual(['started', 'failed'])
+  })
+})
+
+describe('Gateway.local: audit failures', () => {
+  /** An audit log whose write-ahead (`start`) or outcome (`finish`) append fails. */
+  const failing = (which: 'start' | 'finish') => (workspace: string) => {
+    const log = new AuditLog(auditFile(workspace))
+    if (which === 'start') log.start = async (_e: Omit<AuditStart, 'started' | 'ts'>) => Promise.reject(new Error('disk full'))
+    else log.finish = async (_e: Omit<AuditFinish, 'ts'>) => Promise.reject(new Error('disk full'))
+    return log
+  }
+
+  it('a failed write-ahead entry: the command was not run', async () => {
+    await d.cleanup()
+    d = await fakeDesktop({ openAudit: failing('start') })
+    const err = await refusal(local('queue.setPaused', { paused: true }))
+    expect(err.message).toBe('Huntgry could not write its audit log, so the command was not run.')
+    expect(d.calls).not.toContain('queue.setPaused')
+  })
+
+  it('a failed outcome entry after the command ran: says it may have taken effect, so it is not retried blindly', async () => {
+    await d.cleanup()
+    d = await fakeDesktop({ openAudit: failing('finish') })
+    const err = await refusal(local('queue.setPaused', { paused: true }))
+    expect(err.message).toBe('The command ran, but Huntgry could not record its outcome in the audit log. Check the app before you try again.')
+    expect(d.calls).toContain('queue.setPaused')
+    expect(d.queue.paused).toBe(true)
+  })
+})
+
+describe('Gateway.local: add by URL budget', () => {
+  it('one posting fetch at a time per caller, at most 6 a minute, so a burst cannot stall the desktop loader', async () => {
+    let release!: () => void
+    const stalled = new Promise<void>((r) => (release = r))
+    const addUrl = d.services.jobs.addUrl
+    d.services.jobs.addUrl = async (w, url) => {
+      await stalled
+      return addUrl(w, url)
+    }
+    const first = local('jobs.addUrl', { url: 'https://jobs.example.com/1' })
+    await new Promise((r) => setTimeout(r, 20))
+    const overlap = await refusal(local('jobs.addUrl', { url: 'https://jobs.example.com/2' }))
+    expect(overlap).toMatchObject({ code: 'rate-limited', message: 'Huntgry is still fetching the last posting. Wait for it, then add the next one.' })
+    release()
+    await first
+    for (let i = 0; i < 5; i++) await local('jobs.addUrl', { url: `https://jobs.example.com/${i + 3}` })
+    expect((await refusal(local('jobs.addUrl', { url: 'https://jobs.example.com/9' }))).message).toBe('At most 6 postings a minute.')
+    d.now.value += 60_001
+    expect(await local('jobs.addUrl', { url: 'https://jobs.example.com/10' })).toMatchObject({ id: 'url:new' })
+  })
+
+  it('a refused URL releases the slot', async () => {
+    await refusal(local('jobs.addUrl', { url: 'https://intranet.example.com/job' }))
+    expect(await local('jobs.addUrl', { url: 'https://jobs.example.com/1' })).toMatchObject({ id: 'url:new' })
+  })
+})
+
+describe('Gateway.local: job reads', () => {
+  it('localJob finds a job by id or alias; an unknown id and a rate-limited read are audited refusals', async () => {
+    expect((await d.gateway.localJob(MCP_CALLER, 'url:1')).title).toBe('Backend Engineer')
+    const missing = await refusal(d.gateway.localJob(MCP_CALLER, 'url:nope'))
+    expect(missing).toMatchObject({ code: 'invalid', message: 'No saved job has this id. List the jobs with huntgry_list_jobs.' })
+    // Two reads so far: 28 more fill the 30-a-minute budget.
+    for (let i = 0; i < 28; i++) await d.gateway.localJobs(MCP_CALLER)
+    expect((await refusal(d.gateway.localJobs(MCP_CALLER))).code).toBe('rate-limited')
+    const lines = await d.auditLines()
+    expect(lines.map((l) => [l.deviceId, l.name, l.ok, (l.error as { code: string }).code])).toEqual([
+      ['claude-mcp', 'jobs.get', false, 'invalid'],
+      ['claude-mcp', 'jobs.list', false, 'rate-limited']
+    ])
+  })
+})
+
+describe('Gateway.local: the phone redelivery index', () => {
+  it('local entries stay out of the bounded index, so they never evict a phone result', async () => {
+    const log = new AuditLog(auditFile(d.workspace), 4)
+    await log.start({ id: 'cmd-1', deviceId: 'phone-1', seq: 1, name: 'queue.setPaused' })
+    await log.finish({ id: 'cmd-1', deviceId: 'phone-1', seq: 1, name: 'queue.setPaused', ok: true, result: { paused: true } })
+    for (let i = 0; i < 10; i++) {
+      await log.start({ id: `local-${i}`, deviceId: MCP_CALLER.id, sid: 'local', name: 'queue.setPaused' })
+      await log.finish({ id: `local-${i}`, deviceId: MCP_CALLER.id, sid: 'local', name: 'queue.setPaused', ok: true })
+    }
+    expect(log.lookup('phone-1', 'cmd-1')).toMatchObject({ state: 'finished', ok: true, result: { paused: true } })
+    expect(log.lookup(MCP_CALLER.id, 'local-0')).toBeNull()
+    // And after a reload from disk.
+    const reloaded = new AuditLog(auditFile(d.workspace), 4)
+    await reloaded.load()
+    expect(reloaded.lookup('phone-1', 'cmd-1')).toMatchObject({ state: 'finished', ok: true })
+    // The JSONL keeps every local entry.
+    expect((await d.auditLines()).filter((l) => l.deviceId === MCP_CALLER.id)).toHaveLength(20)
   })
 })

@@ -5,7 +5,7 @@ import type { Job } from '@shared/jobs-types'
 import type { QueueState } from '@shared/queue-types'
 import type { RunSummary } from '@shared/runner-types'
 import { ProtocolError } from '@shared/remote'
-import { auditFile } from '../remote/audit'
+import { AuditLog, auditFile } from '../remote/audit'
 import type { DeviceStore } from '../remote/devices'
 import { Gateway, MCP_CALLER, type GatewayServices } from '../remote/gateway'
 import { job, queueState, run } from '../remote/test-helpers'
@@ -38,7 +38,7 @@ const noPhones = { list: () => [], raiseLastSeq: () => undefined } as unknown as
 
 export const RUN_ID = '20261214-101500-a1b2c3'
 
-export async function fakeDesktop(): Promise<FakeDesktop> {
+export async function fakeDesktop(opts: { openAudit?: (workspace: string) => AuditLog } = {}): Promise<FakeDesktop> {
   const workspace = await mkdtemp(join(tmpdir(), 'huntgry-mcp-ws-'))
   const calls: string[] = []
   const now = { value: Date.parse('2026-12-14T10:00:00.000Z') }
@@ -120,12 +120,12 @@ export async function fakeDesktop(): Promise<FakeDesktop> {
     resolveHost: async (host) => (host === 'jobs.example.com' ? ['93.184.216.34'] : ['127.0.0.1']),
     now: () => now.value
   }
-  const gateway = new Gateway(services, noPhones)
+  const gateway = new Gateway(services, noPhones, opts.openAudit)
   return {
     workspace,
     services,
     gateway,
-    backend: { command: (name, args) => gateway.local(MCP_CALLER, name, args), jobs: () => gateway.localJobs(MCP_CALLER) },
+    backend: { command: (name, args) => gateway.local(MCP_CALLER, name, args), jobs: () => gateway.localJobs(MCP_CALLER), job: (id) => gateway.localJob(MCP_CALLER, id) },
     calls,
     get jobs() {
       return desk.jobs

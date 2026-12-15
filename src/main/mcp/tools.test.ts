@@ -144,13 +144,24 @@ describe('write tools', () => {
     expect(text(await call('huntgry_queue_resume'))).toMatch(/^Queue: running/)
     const reply = await call('huntgry_reply_to_run', { runId: RUN_ID, text: 'Berlin' })
     expect(text(reply)).toMatch(/^Reply sent\./)
-    expect(reply.structuredContent).toMatchObject({ run: { id: RUN_ID, status: 'running' } })
+    expect(reply.structuredContent).toMatchObject({ run: { id: RUN_ID, status: 'running' }, held: false })
     const lines = await d.auditLines()
     expect(lines.filter((l) => !l.started).map((l) => [l.deviceId, l.name, l.ok])).toEqual([
       ['claude-mcp', 'queue.setPaused', true],
       ['claude-mcp', 'queue.setPaused', true],
       ['claude-mcp', 'run.reply', true]
     ])
+  })
+})
+
+describe('a held reply', () => {
+  it('says the reply is queued when the queue holds it for a free slot', async () => {
+    d.services.queue.reply = async () => 'held'
+    const reply = await call('huntgry_reply_to_run', { runId: RUN_ID, text: 'Berlin' })
+    expect(reply.isError).toBeFalsy()
+    expect(text(reply)).toMatch(/^Reply queued: the run continues with it when the queue has a free slot\./)
+    expect(reply.structuredContent).toMatchObject({ run: { id: RUN_ID, status: 'waiting' }, held: true })
+    expect(d.calls).not.toContain('runs.reply')
   })
 })
 
@@ -165,7 +176,10 @@ describe('review ids', () => {
         if (name === 'review.get' && (args as { applicationId: string }).applicationId === long) return review
         throw new Error(`unexpected ${name}`)
       },
-      jobs: async () => []
+      jobs: async () => [],
+      job: async () => {
+        throw new Error('unexpected job')
+      }
     }
     const server = new McpServer({ name: 'huntgry', version: 'test' })
     registerTools(server, backend)

@@ -4,7 +4,6 @@ import { z } from 'zod'
 import type { Job } from '@shared/jobs-types'
 import {
   LIMITS,
-  ProtocolError,
   REMOTE_AGENT_IDS,
   REMOTE_DATE_STYLES,
   REMOTE_MAX_JOBS,
@@ -40,6 +39,8 @@ export interface McpBackend {
   command(name: LocalCommandName, args?: unknown): Promise<unknown>
   /** The open workspace's saved jobs, as the Jobs page lists them (rate-limited like `jobs.list`). */
   jobs(): Promise<Job[]>
+  /** One saved job by id or alias; an unknown id is a refusal the gateway audits. */
+  job(jobId: string): Promise<Job>
 }
 
 /** A posting's description is cut here in `huntgry_get_job` (the agent gets the full text when tailoring). */
@@ -267,9 +268,7 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
     },
     ({ jobId: id }) =>
       guarded(async () => {
-        const job = (await backend.jobs()).find((j) => j.id === id || j.aliases?.includes(id))
-        if (!job) throw new ProtocolError('invalid', 'No saved job has this id. List the jobs with huntgry_list_jobs.')
-        const d = projectJobDetail(job)
+        const d = projectJobDetail(await backend.job(id))
         const text = [
           `${line(d.title, d.company, d.location)} [${d.id}]`,
           line(d.remote ? 'remote' : null, d.salary, d.source, d.tailored ? 'tailored' : null, d.dismissed ? 'dismissed' : null),
@@ -445,8 +444,10 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
     },
     ({ runId: id, text }) =>
       guarded(async () => {
-        const run = (await backend.command('run.reply', { runId: id, text })) as RemoteRun
-        return ok(`Reply sent.\n${runLine(run)}`, { run })
+        const { run, held } = (await backend.command('run.reply', { runId: id, text })) as { run: RemoteRun; held: boolean }
+        // Held: the queue delivers the answer when a slot is free; the run is unchanged until then.
+        const head = held ? 'Reply queued: the run continues with it when the queue has a free slot.' : 'Reply sent.'
+        return ok(`${head}\n${runLine(run)}`, { run, held })
       })
   )
 }

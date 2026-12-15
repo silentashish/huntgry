@@ -217,6 +217,11 @@ export const LOCAL_COMMANDS = [
 export type LocalCommandName = (typeof LOCAL_COMMANDS)[number]
 
 const NO_WORKSPACE = 'No workspace is open in Huntgry. Open one in the app first.'
+const NO_SUCH_JOB = 'No saved job has this id. List the jobs with huntgry_list_jobs.'
+const NOT_RUN_NO_AUDIT = 'Huntgry could not write its audit log, so the command was not run.'
+const OUTCOME_NOT_RECORDED = 'The command ran, but Huntgry could not record its outcome in the audit log. Check the app before you try again.'
+/** `jobs.addUrl` for a local caller (#193): one fetch at a time, at most 6 a minute. */
+const LOCAL_FETCH = { concurrent: 1, perMinute: 6 } as const
 const NOT_LOCAL = 'This command is not available here. Use the Huntgry app or your phone.'
 
 /** Revisions remembered per device (a phone looks at a few results, not hundreds). */
@@ -569,7 +574,8 @@ export class Gateway {
    * the write-ahead audit entry before it runs and its outcome after, under the caller's id;
    * a refused or failed command is audited too. Successful reads are not (Claude reads often;
    * the 200-row view in Settings would hide the phone's commands). Resolves to the projected
-   * body; rejects with a `ProtocolError` carrying the message the app shows.
+   * body (`run.reply`: `{ run, held }`, so the caller can tell a held answer from a delivered
+   * one); rejects with a `ProtocolError` carrying the message the app shows.
    */
   async local(caller: LocalCaller, name: string, args?: unknown): Promise<unknown> {
     const id = `local-${randomUUID()}`
@@ -577,6 +583,8 @@ export class Gateway {
     const shown = name.slice(0, 64)
     let audit: AuditLog | null = null
     let started = false
+    let executed = false
+    let releaseFetch: (() => void) | null = null
     try {
       const workspace = await this.localWorkspace()
       audit = await durable(this.auditFor(workspace.path))
@@ -585,38 +593,90 @@ export class Gateway {
       if (REVIEW_COMMANDS.includes(command.name) && !this.services.review) throw new ProtocolError('unsupported', UNSUPPORTED)
       this.checkRate(caller.id, command)
       const who: Caller = { id: caller.id, sid: 'local' }
-      if (isReadCommand(command.name)) return await this.execute(who, command, workspace)
+      if (isReadCommand(command.name)) return await this.execute(who, command, workspace, true)
+      // The desktop's posting loader fetches one page at a time: a burst would stall Add by URL in the app.
+      if (command.name === 'jobs.addUrl') releaseFetch = this.admitFetch(caller.id)
       await durable(audit.start({ id, deviceId: caller.id, sid: 'local', name: command.name, ts: at }))
       started = true
       await this.requireSameWorkspace(workspace)
-      const body = await this.execute(who, command, workspace)
+      const body = await this.execute(who, command, workspace, true)
+      executed = true
       await durable(audit.finish({ id, deviceId: caller.id, sid: 'local', name: command.name, ok: true, result: body }))
       return body
     } catch (err) {
-      if (err instanceof DurabilityError) throw new ProtocolError('failed', 'Huntgry could not write its audit log, so the command was not run.')
+      if (err instanceof DurabilityError) {
+        console.error(`[remote] ${shown} from ${caller.name}: audit write failed:`, err.cause)
+        // Only the outcome entry failed: the command did run, and a retry would run it twice.
+        throw new ProtocolError('failed', executed ? OUTCOME_NOT_RECORDED : NOT_RUN_NO_AUDIT)
+      }
       const error = localError(err)
       if (!(err instanceof ProtocolError)) console.error(`[remote] ${shown} from ${caller.name} failed:`, err)
       if (audit) {
         await audit.finish({ id, deviceId: caller.id, sid: 'local', name: shown, ok: false, error, ...(started ? {} : { ts: at }) }).catch((e: unknown) => console.error('[remote] audit write failed:', e))
       }
       throw new ProtocolError(error.code, error.message)
+    } finally {
+      releaseFetch?.()
+    }
+  }
+
+  /** Posting fetches a local caller has running (at most `LOCAL_FETCH.concurrent`) and started this minute. */
+  private fetching = new Map<string, number>()
+  private fetchStamps = new Map<string, number[]>()
+
+  /** Admits one `jobs.addUrl` fetch for a local caller, or refuses it; returns the release. */
+  private admitFetch(callerId: string): () => void {
+    const now = this.now()
+    const running = this.fetching.get(callerId) ?? 0
+    if (running >= LOCAL_FETCH.concurrent) rateLimited('Huntgry is still fetching the last posting. Wait for it, then add the next one.')
+    const stamps = (this.fetchStamps.get(callerId) ?? []).filter((t) => now - t < 60_000)
+    if (stamps.length >= LOCAL_FETCH.perMinute) rateLimited(`At most ${LOCAL_FETCH.perMinute} postings a minute.`)
+    stamps.push(now)
+    this.fetchStamps.set(callerId, stamps)
+    this.fetching.set(callerId, running + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.fetching.set(callerId, Math.max(0, (this.fetching.get(callerId) ?? 1) - 1))
     }
   }
 
   /**
-   * The saved jobs of the open workspace, as the Jobs page lists them, for a local caller's
-   * job lookups (#193): a read, rate-limited like `jobs.list`.
+   * A local caller's read that is not a phone command (job lookups, #193), under the same
+   * policy as `local`: rate-limited like `jobs.list`, a refusal or failure audited, a
+   * successful read not.
    */
-  async localJobs(caller: LocalCaller): Promise<Job[]> {
+  private async localRead<T>(caller: LocalCaller, name: string, read: (workspace: WorkspaceIdentity) => Promise<T>): Promise<T> {
+    let audit: AuditLog | null = null
+    const at = new Date(this.now()).toISOString()
     try {
       const workspace = await this.localWorkspace()
+      audit = await durable(this.auditFor(workspace.path))
       this.checkRate(caller.id, { name: 'jobs.list', args: {} })
-      return await this.services.jobs.list(workspace.path)
+      return await read(workspace)
     } catch (err) {
+      if (err instanceof DurabilityError) throw new ProtocolError('failed', 'Huntgry could not read its audit log. Check the app and try again.')
       const error = localError(err)
-      if (!(err instanceof ProtocolError)) console.error(`[remote] jobs from ${caller.name} failed:`, err)
+      if (!(err instanceof ProtocolError)) console.error(`[remote] ${name} from ${caller.name} failed:`, err)
+      if (audit) await audit.finish({ id: `local-${randomUUID()}`, deviceId: caller.id, sid: 'local', name, ok: false, error, ts: at }).catch((e: unknown) => console.error('[remote] audit write failed:', e))
       throw new ProtocolError(error.code, error.message)
     }
+  }
+
+  /** The saved jobs of the open workspace, as the Jobs page lists them (#193): a local read. */
+  localJobs(caller: LocalCaller): Promise<Job[]> {
+    return this.localRead(caller, 'jobs.list', (workspace) => this.services.jobs.list(workspace.path))
+  }
+
+  /** One saved job by its id or an alias (#193): a local read; an unknown id is an audited refusal. */
+  localJob(caller: LocalCaller, jobId: unknown): Promise<Job> {
+    return this.localRead(caller, 'jobs.get', async (workspace) => {
+      if (typeof jobId !== 'string' || !jobId || jobId.length > LIMITS.jobIdChars) throw new ProtocolError('invalid', 'Give a saved job id.')
+      const job = (await this.services.jobs.list(workspace.path)).find((j) => j.id === jobId || j.aliases?.includes(jobId))
+      if (!job) throw new ProtocolError('invalid', NO_SUCH_JOB)
+      return job
+    })
   }
 
   /** The open workspace for a local caller, or the reason there is none in words it can act on. */
@@ -671,9 +731,9 @@ export class Gateway {
   }
 
   /** Dispatches an allow-listed, validated command onto the services (the `case` per command the ADR describes). */
-  private async execute(device: Caller, command: RemoteCommand, workspace: WorkspaceIdentity): Promise<unknown> {
+  private async execute(device: Caller, command: RemoteCommand, workspace: WorkspaceIdentity, local = false): Promise<unknown> {
     try {
-      return await this.dispatch(device, command, workspace)
+      return await this.dispatch(device, command, workspace, local)
     } catch (err) {
       if (err instanceof WorkspaceChangedError) throw new ProtocolError('invalid', err.message)
       throw err
@@ -681,7 +741,7 @@ export class Gateway {
   }
 
   /** Every service call gets `workspace.path` (checked against `Envelope.ws`), never the open workspace. */
-  private async dispatch(device: Caller, command: RemoteCommand, workspace: WorkspaceIdentity): Promise<unknown> {
+  private async dispatch(device: Caller, command: RemoteCommand, workspace: WorkspaceIdentity, local = false): Promise<unknown> {
     const s = this.services
     const ws = workspace.path
     switch (command.name) {
@@ -739,13 +799,15 @@ export class Gateway {
         // The same rules as RUNNER_CHANNELS.reply: non-empty, at most MAX_TEXT, the queue first,
         // and an unattended run continues only through the queue (process cap, pipeline policy, verify gate).
         if (!text.trim() || text.length > MAX_TEXT) throw new ProtocolError('invalid', 'Type a reply first.')
+        // A local caller (#193) also learns whether the answer was delivered or is held; the phone gets the run only.
+        const answer = (run: RunSummary, held: boolean) => (local ? { run: projectRun(run), held } : projectRun(run))
         const viaQueue = await s.queue.reply(ws, runId, text)
         // Held by the queue until a slot is free (like a desktop reply): the run is unchanged for now.
-        if (viaQueue === 'held') return projectRun((await s.runs.get(ws, runId)).run)
-        if (viaQueue) return projectRun(viaQueue)
+        if (viaQueue === 'held') return answer((await s.runs.get(ws, runId)).run, true)
+        if (viaQueue) return answer(viaQueue, false)
         const { run } = await s.runs.get(ws, runId)
         if (run.unattended || run.params.unattended) throw new ProtocolError('failed', UNATTENDED_REPLY)
-        return projectRun(await s.runs.reply(ws, runId, text))
+        return answer(await s.runs.reply(ws, runId, text), false)
       }
       case 'run.stop':
         return projectRun(await s.runs.stop(ws, requireRunId(command.args.runId)))
