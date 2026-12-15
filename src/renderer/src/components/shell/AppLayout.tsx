@@ -7,7 +7,7 @@ import {
   NavigationContext,
   WIDE,
   locationOf,
-  openJobLocation,
+  openJobDecision,
   redirect,
   type Location,
   type NavPage,
@@ -78,11 +78,16 @@ export function AppLayout({ workspacePath, initialLocation, profile = null, onSw
   )
 
   // Claude's huntgry_open_job (#193): one saved job's drawer or one application's Board card, nothing else.
+  // A prompt already on screen is never replaced; the window tells Claude what it did.
+  const prompting = useRef(false)
+  prompting.current = pending !== null
   useEffect(
     () =>
-      api.on('mcp:open-job', (target) => {
-        const next = openJobLocation(target)
-        if (next) guarded(() => setLocation(next))
+      api.on('mcp:open-job', (request) => {
+        const decision = openJobDecision(request, { prompting: prompting.current, guarded: guard.current !== null })
+        if (!decision) return
+        if (decision.outcome !== 'busy') guarded(() => setLocation(decision.location))
+        api.mcp.ackOpen(request.requestId, decision.outcome)
       }),
     [guarded]
   )

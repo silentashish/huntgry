@@ -13,6 +13,7 @@ import { initAutomation, stopAutomation } from './automation/ipc'
 import { setReviewAuthorityRoot } from './review/authority'
 import { stopQueue } from './queue/ipc'
 import { startMcp, stopMcp } from './mcp/ipc'
+import { setShellWindow } from './shell-window'
 import { startRemote, stopRemote } from './remote/ipc'
 import { registerIpcHandlers } from './ipc'
 
@@ -47,6 +48,8 @@ function createWindow(): void {
       nodeIntegration: false
     }
   })
+  // The window Claude's huntgry_open_job may bring forward (#193); never a hidden helper window.
+  setShellWindow(win)
 
   win.once('ready-to-show', () => win.show())
   // Job postings open in in-app tabs drawn over this window (src/main/browser).

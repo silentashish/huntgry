@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { tailorPrefillFor, type Job } from '@shared/jobs-types'
-import { DEFAULT_LOCATION, FULL_BLEED, locationOf, NAV_GROUPS, PAGE_LABEL, PAGES, paramsFor, redirect, WIDE, type Location, openJobLocation } from './navigation'
+import { DEFAULT_LOCATION, FULL_BLEED, locationOf, NAV_GROUPS, PAGE_LABEL, PAGES, paramsFor, redirect, WIDE, type Location, openJobLocation, openJobDecision } from './navigation'
 
 describe('navigation', () => {
   it('starts on the dashboard and lists every page once', () => {
@@ -130,5 +130,15 @@ describe('openJobLocation (#193, huntgry_open_job)', () => {
     for (const bad of [null, 'jobs', {}, { page: 'settings' }, { page: 'tailor', jobId: 'url:1' }, { page: 'jobs' }, { page: 'jobs', jobId: '' }, { page: 'board', jobId: 'url:1' }, { page: 'browser', url: 'https://evil.example.com' }]) {
       expect(openJobLocation(bad), JSON.stringify(bad)).toBeNull()
     }
+  })
+})
+
+describe('openJobDecision (#193, what the shell answers)', () => {
+  const target = { page: 'jobs', jobId: 'url:1', requestId: 'r1' }
+  it('opens at once, asks first when work is unsaved, and never replaces a prompt already showing', () => {
+    expect(openJobDecision(target, { prompting: false, guarded: false })?.outcome).toBe('opened')
+    expect(openJobDecision(target, { prompting: false, guarded: true })?.outcome).toBe('pending')
+    expect(openJobDecision(target, { prompting: true, guarded: true })?.outcome).toBe('busy')
+    expect(openJobDecision({ page: 'settings', requestId: 'r1' }, { prompting: false, guarded: false })).toBeNull()
   })
 })

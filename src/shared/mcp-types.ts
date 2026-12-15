@@ -36,6 +36,8 @@ export interface McpApi {
   addToClaudeCode(): Promise<McpAddResult>
   /** Copies the full `claude mcp add …` command, token included, to the clipboard. */
   copyCommand(): Promise<void>
+  /** The window's answer to an `mcp:open-job` request (renderer → main, one-way). */
+  ackOpen(requestId: string, outcome: OpenOutcome): void
 }
 
 /**
@@ -44,9 +46,20 @@ export interface McpApi {
  */
 export type OpenTarget = { page: 'jobs'; jobId: string } | { page: 'board'; applicationId: string }
 
+/**
+ * What the window did with an open request: `opened`; `pending` (unsaved work: the owner is asked
+ * to confirm leaving, and the job opens only if they do); `busy` (such a prompt is already showing:
+ * nothing was replaced); `unconfirmed` (no answer from the window, e.g. no workspace open yet).
+ */
+export const OPEN_OUTCOMES = ['opened', 'pending', 'busy', 'unconfirmed'] as const
+export type OpenOutcome = (typeof OPEN_OUTCOMES)[number]
+
+/** An open request as the window gets it: the target and the id to answer with. */
+export type OpenRequest = OpenTarget & { requestId: string }
+
 export interface McpEvents {
-  /** Main → renderer (#193): open this job; the renderer accepts only these two shapes. */
-  'mcp:open-job': OpenTarget
+  /** Main → renderer (#193): open this job; the renderer accepts only these two shapes and answers with `ackOpen`. */
+  'mcp:open-job': OpenRequest
 }
 
 export const MCP_CHANNELS = {
@@ -54,5 +67,6 @@ export const MCP_CHANNELS = {
   setEnabled: 'mcp:set-enabled',
   regenerateToken: 'mcp:regenerate-token',
   addToClaudeCode: 'mcp:add-to-claude-code',
-  copyCommand: 'mcp:copy-command'
+  copyCommand: 'mcp:copy-command',
+  ackOpen: 'mcp:open-job-ack'
 } as const

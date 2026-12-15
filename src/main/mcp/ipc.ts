@@ -8,6 +8,8 @@ import type { Cipher } from '../remote/credentials'
 import { MCP_CALLER, type Gateway } from '../remote/gateway'
 import { remoteGateway } from '../remote/ipc'
 import { requireBoolean } from '../remote/validate'
+import { shellWindow } from '../shell-window'
+import { openRequests } from './board-service'
 import { addCommand, addToClaudeCode, maskedAddCommand, type Exec } from './claude'
 import { mcpUrl, startMcpHttpServer, type McpHttpServer } from './http'
 import { readMcpSettings, setMcpEnabled } from './settings'
@@ -39,16 +41,28 @@ let applying: Promise<void> = Promise.resolve()
 
 const backendFor = (gateway: Gateway): McpBackend => ({
   command: (name, args) => gateway.local(MCP_CALLER, name, args),
-  job: (id) => gateway.localJob(MCP_CALLER, id),
+  jobDetail: (id) => gateway.localJobDetail(MCP_CALLER, id),
   board: () => gateway.localBoard(MCP_CALLER),
   move: (target, status) => gateway.localMove(MCP_CALLER, target, status),
   open: (target) => gateway.localOpen(MCP_CALLER, target)
 })
 
+/** The gateway the server calls (the app's one), once it was started. */
+let bound: Gateway | null = null
+
+/**
+ * Closes the listener in the order that keeps writes whole: local writes stop being admitted
+ * at their commit boundary first (`stopLocal`), the server stops admitting requests and drains
+ * admitted calls (up to its deadline), and then every write already past its write-ahead entry
+ * is waited for until its outcome is recorded, deadline or not, so the queue and the runs stop
+ * only after them.
+ */
 async function stopServer(): Promise<void> {
   const running = server
   server = null
+  const committed = bound?.stopLocal() ?? Promise.resolve()
   await running?.close()
+  await committed
 }
 
 /**
@@ -72,6 +86,8 @@ function apply(change?: () => Promise<void>): Promise<void> {
     try {
       token = await tokenStore().ensure()
       const gateway = await remoteGateway()
+      bound = gateway
+      gateway.resumeLocal()
       server = await startMcpHttpServer({ backend: backendFor(gateway), token: () => token, port: settings.port, version: app.getVersion() })
       lastError = undefined
     } catch (err) {
@@ -167,6 +183,7 @@ const api: McpApi = {
     const outcome = await addToClaudeCode(exec, await findClaude(), port, current)
     return { ...outcome, state: await currentState() }
   },
+  ackOpen: (requestId, outcome) => openRequests.ack(requestId, outcome),
   copyCommand: async () => {
     const { port, token: current } = requireRunning()
     clipboard.writeText(addCommand(port, current))
@@ -190,4 +207,9 @@ export function registerMcpIpc(): void {
   ipcMain.handle(MCP_CHANNELS.regenerateToken, () => api.regenerateToken())
   ipcMain.handle(MCP_CHANNELS.addToClaudeCode, () => api.addToClaudeCode())
   ipcMain.handle(MCP_CHANNELS.copyCommand, () => api.copyCommand())
+  // Only the shell window may answer an open request (a helper window's page never can).
+  ipcMain.on(MCP_CHANNELS.ackOpen, (e, requestId: unknown, outcome: unknown) => {
+    if (e.sender !== shellWindow()?.webContents) return
+    openRequests.ack(requestId, outcome)
+  })
 }

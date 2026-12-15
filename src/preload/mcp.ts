@@ -6,5 +6,6 @@ export const mcp: McpApi = {
   setEnabled: (enabled) => ipcRenderer.invoke(MCP_CHANNELS.setEnabled, enabled),
   regenerateToken: () => ipcRenderer.invoke(MCP_CHANNELS.regenerateToken),
   addToClaudeCode: () => ipcRenderer.invoke(MCP_CHANNELS.addToClaudeCode),
-  copyCommand: () => ipcRenderer.invoke(MCP_CHANNELS.copyCommand)
+  copyCommand: () => ipcRenderer.invoke(MCP_CHANNELS.copyCommand),
+  ackOpen: (requestId, outcome) => ipcRenderer.send(MCP_CHANNELS.ackOpen, requestId, outcome)
 }

@@ -1,5 +1,5 @@
 import type { BoardColumnId } from '@shared/board'
-import type { OpenTarget } from '@shared/mcp-types'
+import type { OpenOutcome, OpenTarget } from '@shared/mcp-types'
 import type { AgentId, JobSourceTag } from '@shared/runner-types'
 import { createContext, useContext } from 'react'
 
@@ -218,4 +218,16 @@ export function openJobLocation(target: unknown): Location | null {
   if (t.page === 'board' && typeof t.applicationId === 'string' && t.applicationId) return locationOf('board', { applicationId: t.applicationId })
   if (t.page === 'jobs' && typeof t.jobId === 'string' && t.jobId) return locationOf('jobs', { tab: 'saved', openId: t.jobId })
   return null
+}
+
+/**
+ * What the shell does with an open request (#193) and what it answers Claude: nothing to open
+ * (`null`: no answer, so Claude hears "unconfirmed"); a confirmation prompt already showing:
+ * `busy`, nothing replaced; unsaved work: `pending`, the owner is asked first; else `opened`.
+ */
+export function openJobDecision(target: unknown, state: { prompting: boolean; guarded: boolean }): { location: Location; outcome: Exclude<OpenOutcome, 'unconfirmed'> } | null {
+  const location = openJobLocation(target)
+  if (!location) return null
+  if (state.prompting) return { location, outcome: 'busy' }
+  return { location, outcome: state.guarded ? 'pending' : 'opened' }
 }
