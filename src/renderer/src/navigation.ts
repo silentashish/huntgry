@@ -211,12 +211,15 @@ export function useNavigation(): Navigation {
 
 /**
  * Where Claude's `huntgry_open_job` (#193) may take the window: a saved job's drawer on Jobs → Saved, or an
- * application's card on the Board. Anything else in the event is ignored: this is not a general navigation channel.
+ * application's card on the Board; and `huntgry_apply_start` (#195) the Browser page as it is (the Apply panel
+ * follows the session; no address is ever taken from the event). Anything else in the event is ignored: this is
+ * not a general navigation channel.
  */
 export function openJobLocation(target: unknown): Location | null {
   const t = (typeof target === 'object' && target !== null ? target : {}) as Partial<Record<keyof OpenTarget | 'jobId' | 'applicationId', unknown>>
   if (t.page === 'board' && typeof t.applicationId === 'string' && t.applicationId) return locationOf('board', { applicationId: t.applicationId })
   if (t.page === 'jobs' && typeof t.jobId === 'string' && t.jobId) return locationOf('jobs', { tab: 'saved', openId: t.jobId })
+  if (t.page === 'apply') return locationOf('browser')
   return null
 }
 

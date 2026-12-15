@@ -58,6 +58,8 @@ import { BOARD_COLUMN_LABEL } from '@shared/board'
 import type { ApplicationStatus } from '@shared/applications-types'
 import type { OpenOutcome, OpenTarget } from '@shared/mcp-types'
 import { JOB_ID_PATTERN } from '@shared/jobs-types'
+import type { ApplySession } from '@shared/apply-types'
+import { CREDENTIAL_LABEL, projectApplySession, type ApplySessionView } from './apply-view'
 
 /**
  * The remote gateway (ADR-0001, "One command round trip", "Commit order on the desktop"):
@@ -150,6 +152,22 @@ export interface GatewayServices {
     setApplicationStatus(workspace: string, applicationId: string, status: ApplicationStatus): Promise<void>
     setJobDismissed(workspace: string, jobId: string, dismissed: boolean): Promise<void>
     open(target: OpenTarget): Promise<OpenOutcome>
+  }
+  /**
+   * Apply autofill for local callers (#195): the Apply button's own apply service, through a
+   * pinned adapter (`mcp/apply-service.ts`), nothing else. `current` names the workspace the shown session started in. Each
+   * call is bound to the workspace the gateway checked and throws rather than act on another
+   * (a session that started in another workspace, a switch while the command waited). `answer`
+   * has no `remember`: saved answers change only in the app. `show` brings the window forward
+   * on the Browser page, where the Apply panel follows the session. Absent: `unsupported`.
+   */
+  apply?: {
+    current(): Promise<{ session: ApplySession; workspace: string } | null>
+    start(workspace: string, applicationId: string): Promise<ApplySession>
+    fill(workspace: string, sessionId: string): Promise<ApplySession>
+    answer(workspace: string, sessionId: string, fieldId: string, value: string): Promise<ApplySession>
+    cancel(workspace: string, sessionId: string): Promise<void>
+    show(): Promise<OpenOutcome>
   }
   /** Transcripts may be sent to phones (Settings, default on). */
   transcripts(): boolean
@@ -251,6 +269,13 @@ const LOCAL_MOVES_PER_MINUTE = 20
 /** `jobs.addUrl` for a local caller (#193): one fetch at a time, at most 6 a minute. */
 const LOCAL_FETCH = { concurrent: 1, perMinute: 6 } as const
 const NOT_LOCAL = 'This command is not available here. Use the Huntgry app or your phone.'
+const NO_APPLY = 'Apply autofill is not available on this Mac yet. Update Huntgry.'
+const NO_APPLY_SESSION = 'This apply session has ended. Check huntgry_apply_status, or start Apply again.'
+const OTHER_WORKSPACE_SESSION = 'This apply session belongs to another workspace; nothing was done. Finish it in the app.'
+const NO_APPLICATION = 'This job has no tailored application yet. Tailor it first (huntgry_tailor_job), approve the result, then start Apply.'
+const CREDENTIAL_FIELD = 'Huntgry never types a password, sign-in code or id number for Claude. The user types it in the page.'
+/** Apply writes by a local caller (#195): one start every 10 s, one fill or answer every 2 s per session, 30 actions a minute. */
+const APPLY_RATE = { startMs: 10_000, pageMs: 2_000, perMinute: 30 } as const
 
 /** Revisions remembered per device (a phone looks at a few results, not hundreds). */
 const SERVED_PER_DEVICE = 64
@@ -369,7 +394,31 @@ export interface MoveResult {
 /** What opening a job answers: where, what the window did, and the card. `repeated`: answered from the same request seconds ago. */
 export type OpenResult = OpenTarget & { outcome: OpenOutcome; info: BoardInfo; repeated?: true }
 
-/** `{ jobId }` or `{ applicationId }`, exactly one, each a bounded non-empty string. */
+/** What a local Apply action (#195) answers: the session as Claude may see it, and for a start what the window did. */
+export interface ApplyResult {
+  /** Null once a cancel ended it. */
+  session: ApplySessionView | null
+  /** `start`: the window brought forward on the Browser page (or not). */
+  shown?: OpenOutcome
+  /** `start`: the title of a session this start ended (as the Apply button ends it). */
+  replaced?: string
+}
+
+/** The Apply actions a local caller may take (#195); submitting, signing in and saved answers are not among them. */
+export const APPLY_ACTIONS = ['start', 'fill', 'answer', 'cancel'] as const
+export type ApplyAction = (typeof APPLY_ACTIONS)[number]
+
+/** An apply session id as `apply/ipc.ts` checks it. */
+function requireApplySessionId(v: unknown): string {
+  if (typeof v !== 'string' || !/^[0-9a-f-]{36}$/.test(v)) throw new ProtocolError('invalid', 'Give the apply session id huntgry_apply_status shows.')
+  return v
+}
+
+function requireBoundedText(v: unknown, what: string, max: number): string {
+  if (typeof v !== 'string' || !v.trim() || v.length > max) throw new ProtocolError('invalid', `Give ${what} (at most ${max} characters).`)
+  return v
+}
+
 /**
  * A saved job id as the desktop accepts it (`JOB_ID_PATTERN`, the same check `jobs:update` makes):
  * the ids the list tools show can always be passed back, whatever their length.
@@ -929,6 +978,147 @@ export class Gateway {
       },
       () => undefined
     )
+  }
+
+  private applyService(): NonNullable<GatewayServices['apply']> {
+    if (!this.services.apply) throw new ProtocolError('unsupported', NO_APPLY)
+    return this.services.apply
+  }
+
+  /**
+   * The shown apply session (#195) as Claude may see it (`projectApplySession`: labels and
+   * states, never a value), or null. A session that started in another workspace than the open
+   * one is not shown. A local read: rate-limited, refusals audited.
+   */
+  localApplyStatus(caller: LocalCaller): Promise<ApplySessionView | null> {
+    return this.localRead(caller, 'apply.status', async (workspace) => {
+      const current = await this.applyService().current()
+      if (!current || current.workspace !== workspace.path) return null
+      return projectApplySession(current.session)
+    })
+  }
+
+  private applyStamps = new Map<string, number[]>()
+  private lastApply = new Map<string, number>()
+
+  private checkApplyRate(callerId: string, key: string, gapMs: number): void {
+    const now = this.now()
+    const stamps = (this.applyStamps.get(callerId) ?? []).filter((t) => now - t < 60_000)
+    if (stamps.length >= APPLY_RATE.perMinute) rateLimited(`At most ${APPLY_RATE.perMinute} Apply actions a minute.`)
+    const last = this.lastApply.get(`${callerId}\u0000${key}`)
+    if (gapMs > 0 && last !== undefined && now - last < gapMs) rateLimited(`Wait ${Math.ceil((gapMs - (now - last)) / 1000)} s, then try again.`)
+    stamps.push(now)
+    this.applyStamps.set(callerId, stamps)
+    if (gapMs > 0) this.lastApply.set(`${callerId}\u0000${key}`, now)
+  }
+
+  /** The shown session, which must be `sessionId` and belong to `workspace`. */
+  private async pinnedSession(workspace: WorkspaceIdentity, sessionId: string): Promise<ApplySession> {
+    const current = await this.applyService().current()
+    if (!current || current.session.id !== sessionId) throw new ProtocolError('invalid', NO_APPLY_SESSION)
+    if (current.workspace !== workspace.path) throw new ProtocolError('invalid', OTHER_WORKSPACE_SESSION)
+    return current.session
+  }
+
+  /**
+   * One Apply action for a local caller (#195): start a tailored application's autofill, fill the
+   * page again, answer one open question of the page's report, or end the session. Each goes to
+   * the Apply button's own apply service and nowhere else: submitting, signing in,
+   * saved answers and settings, and navigating the browser are not reachable. Like a Board move:
+   * the write-ahead and outcome audit entries under the caller (the answer's text is never
+   * written, only the session and field ids), the rate limits, and the workspace the call checked
+   * (a session from another workspace, or a switch while it waited, is refused). A start for an
+   * application already marked applied needs `confirmAlreadyApplied` (the Apply button asks
+   * first), and ends an open session exactly as the button does.
+   */
+  async localApply(caller: LocalCaller, action: unknown, args?: unknown): Promise<ApplyResult> {
+    const id = `local-${randomUUID()}`
+    const at = new Date(this.now()).toISOString()
+    const name = typeof action === 'string' && (APPLY_ACTIONS as readonly string[]).includes(action) ? `apply.${action}` : 'apply.unknown'
+    let audit: AuditLog | null = null
+    let started = false
+    let executed = false
+    let releaseCommit: (() => void) | null = null
+    try {
+      const workspace = await this.localWorkspace()
+      audit = await durable(this.auditFor(workspace.path))
+      if (name === 'apply.unknown') throw new ProtocolError('denied', NOT_LOCAL)
+      const apply = this.applyService()
+      const a = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>
+      let detail: Record<string, unknown>
+      let run: () => Promise<ApplyResult>
+      switch (action as ApplyAction) {
+        case 'start': {
+          const { card } = await this.boardCard(workspace, { ...(a.jobId !== undefined ? { jobId: a.jobId } : {}), ...(a.applicationId !== undefined ? { applicationId: a.applicationId } : {}) })
+          const app = appOf(card)
+          if (!app) throw new ProtocolError('invalid', NO_APPLICATION)
+          if (app.tracking.status === 'applied' && a.confirmAlreadyApplied !== true) {
+            throw new ProtocolError('invalid', `${app.role} at ${app.company} is already marked applied${app.tracking.appliedAt ? ` (${app.tracking.appliedAt.slice(0, 10)})` : ''}. Ask the user whether to open the apply page anyway; if they say yes, call again with confirmAlreadyApplied: true.`)
+          }
+          this.checkApplyRate(caller.id, 'start', APPLY_RATE.startMs)
+          detail = { applicationId: app.id }
+          run = async () => {
+            const before = await apply.current().catch(() => null)
+            const session = await desktopCall(() => apply.start(workspace.path, app.id))
+            const replaced = before && before.session.id !== session.id ? before.session.title : undefined
+            return { session: projectApplySession(session), ...(replaced ? { replaced } : {}) }
+          }
+          break
+        }
+        case 'fill': {
+          const sessionId = requireApplySessionId(a.sessionId)
+          await this.pinnedSession(workspace, sessionId)
+          this.checkApplyRate(caller.id, `page:${sessionId}`, APPLY_RATE.pageMs)
+          detail = { sessionId }
+          run = async () => ({ session: projectApplySession(await desktopCall(() => apply.fill(workspace.path, sessionId))) })
+          break
+        }
+        case 'answer': {
+          const sessionId = requireApplySessionId(a.sessionId)
+          const fieldId = requireBoundedText(a.fieldId, 'the fieldId huntgry_apply_status lists', 200)
+          const value = requireBoundedText(a.value, 'an answer', 500)
+          const session = await this.pinnedSession(workspace, sessionId)
+          const field = session.report?.fields.find((f) => f.fieldId === fieldId)
+          if (field && CREDENTIAL_LABEL.test(field.label)) throw new ProtocolError('invalid', CREDENTIAL_FIELD)
+          this.checkApplyRate(caller.id, `page:${sessionId}`, APPLY_RATE.pageMs)
+          // Never the answer itself: it may be a demographic or sponsorship answer.
+          detail = { sessionId, fieldId }
+          run = async () => ({ session: projectApplySession(await desktopCall(() => apply.answer(workspace.path, sessionId, fieldId, value))) })
+          break
+        }
+        case 'cancel': {
+          const sessionId = requireApplySessionId(a.sessionId)
+          await this.pinnedSession(workspace, sessionId)
+          this.checkApplyRate(caller.id, `cancel:${sessionId}`, 0)
+          detail = { sessionId }
+          run = async () => {
+            await desktopCall(() => apply.cancel(workspace.path, sessionId))
+            return { session: null }
+          }
+          break
+        }
+      }
+      releaseCommit = this.enterCommit()
+      await durable(audit.start({ id, deviceId: caller.id, sid: 'local', name, ts: at, detail }))
+      started = true
+      await this.requireSameWorkspace(workspace)
+      const result = await run()
+      executed = true
+      await durable(audit.finish({ id, deviceId: caller.id, sid: 'local', name, ok: true, result: { sessionId: result.session?.sessionId ?? detail.sessionId ?? null, status: result.session?.status ?? 'ended' } }))
+      if (action === 'start') {
+        // After the outcome: bringing the window forward cannot turn a started session into a failure.
+        result.shown = await apply.show().catch(() => 'unconfirmed' as const)
+      }
+      return result
+    } catch (err) {
+      if (err instanceof DurabilityError) throw new ProtocolError('failed', executed ? OUTCOME_NOT_RECORDED : NOT_RUN_NO_AUDIT)
+      const error = localError(err)
+      if (!(err instanceof ProtocolError)) console.error(`[remote] ${name} from ${caller.name} failed:`, err)
+      if (audit) await audit.finish({ id, deviceId: caller.id, sid: 'local', name, ok: false, error, ...(started ? {} : { ts: at }) }).catch((e: unknown) => console.error('[remote] audit write failed:', e))
+      throw new ProtocolError(error.code, error.message)
+    } finally {
+      releaseCommit?.()
+    }
   }
 
   /** The open workspace for a local caller, or the reason there is none in words it can act on. */

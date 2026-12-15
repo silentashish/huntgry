@@ -260,6 +260,16 @@ export class ApplyService {
     return this.quiet ? null : this.session
   }
 
+  /**
+   * The workspace the shown session started in (#195: Claude's calls are pinned to the workspace they
+   * checked), or null when no session is shown. Automation's unattended fill is never shown.
+   */
+  workspaceOf(sessionId?: string): string | null {
+    if (this.quiet || !this.ctx || !this.session) return null
+    if (sessionId !== undefined && this.ctx.sessionId !== sessionId) return null
+    return this.ctx.workspace
+  }
+
   /** A session is open or starting (Automation waits rather than ending the user's, #154). */
   busy(): boolean {
     return this.starting || (this.ctx !== null && !this.quiet)

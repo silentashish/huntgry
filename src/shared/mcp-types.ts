@@ -41,10 +41,11 @@ export interface McpApi {
 }
 
 /**
- * What Claude (`huntgry_open_job`) may show in the window: one saved job's drawer on Jobs → Saved, or one
- * application's card on the Board. Nothing else is reachable through it.
+ * What Claude may show in the window: one saved job's drawer on Jobs → Saved, or one application's card on
+ * the Board (`huntgry_open_job`), or the Browser page as it is, where the Apply panel follows the session
+ * Claude started (`apply`, #195: no address, no tab). Nothing else is reachable through it.
  */
-export type OpenTarget = { page: 'jobs'; jobId: string } | { page: 'board'; applicationId: string }
+export type OpenTarget = { page: 'jobs'; jobId: string } | { page: 'board'; applicationId: string } | { page: 'apply' }
 
 /**
  * What the window did with an open request: `opened`; `pending` (unsaved work: the owner is asked
@@ -58,7 +59,7 @@ export type OpenOutcome = (typeof OPEN_OUTCOMES)[number]
 export type OpenRequest = OpenTarget & { requestId: string }
 
 export interface McpEvents {
-  /** Main → renderer (#193): open this job; the renderer accepts only these two shapes and answers with `ackOpen`. */
+  /** Main → renderer (#193): open this job (or #195 the Browser page); the renderer accepts only these three shapes and answers with `ackOpen`. */
   'mcp:open-job': OpenRequest
 }
 

@@ -409,6 +409,19 @@ describe('ApplyService', () => {
     await expect(service.start('../../etc/x')).rejects.toThrow()
   })
 
+  it('#195: workspaceOf names the workspace of the shown session only', async () => {
+    await application({ 'job-description.md': `Engineer\n${GH_URL}\n`, 'resume.pdf': '%PDF' })
+    const tab = new FakeTab(fixture('greenhouse-form.html'), GH_URL)
+    const { service } = setup(tab)
+    expect(service.workspaceOf()).toBeNull()
+    const session = await service.start(ID)
+    expect(service.workspaceOf()).toBe(ws)
+    expect(service.workspaceOf(session.id)).toBe(ws)
+    expect(service.workspaceOf('00000000-0000-4000-8000-000000000000')).toBeNull()
+    service.cancel(session.id)
+    expect(service.workspaceOf(session.id)).toBeNull()
+  })
+
   it('opens the apply page, fills it, uploads resume.pdf over CDP and never submits', async () => {
     const dir = await application({ 'job-description.md': `Engineer\n${GH_URL}\n`, 'resume.pdf': '%PDF' })
     const tab = new FakeTab(fixture('greenhouse-form.html'), GH_URL)

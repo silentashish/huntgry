@@ -221,6 +221,20 @@ export const applyForAutomation = {
   current: () => service.current()
 }
 
+/**
+ * Claude's view of the apply service (#195, main only; see `mcp/apply-service.ts`): the Apply button's start,
+ * Fill again, an answer and Cancel, and which workspace the shown session belongs to. Settings, saved answers
+ * and Automation's `prepare` are not part of it.
+ */
+export const applyForMcp = {
+  current: () => service.current(),
+  workspaceOf: (sessionId?: string) => service.workspaceOf(sessionId),
+  start: (applicationId: string) => service.start(applicationId),
+  fill: (sessionId: string) => service.fill(sessionId),
+  answer: (sessionId: string, fieldId: string, value: string, remember: boolean) => service.answer(sessionId, fieldId, value, remember),
+  cancel: (sessionId: string) => service.cancel(sessionId)
+}
+
 /** Ends any apply session (app quit). */
 export function stopApply(): void {
   service.stop()

@@ -34,7 +34,9 @@ export class OpenRequests {
     shell.focus()
     focusApp()
     const requestId = randomUUID()
-    const request: OpenRequest = target.page === 'board' ? { page: 'board', applicationId: target.applicationId, requestId } : { page: 'jobs', jobId: target.jobId, requestId }
+    // Rebuilt field by field: nothing but the target's own fields reaches the window.
+    const request: OpenRequest =
+      target.page === 'board' ? { page: 'board', applicationId: target.applicationId, requestId } : target.page === 'apply' ? { page: 'apply', requestId } : { page: 'jobs', jobId: target.jobId, requestId }
     return new Promise<OpenOutcome>((resolve) => {
       const timer = setTimeout(() => {
         this.waiting.delete(requestId)
