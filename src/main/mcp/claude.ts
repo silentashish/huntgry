@@ -3,9 +3,11 @@ import { mcpUrl } from './http'
 /**
  * Registering Huntgry with Claude Code (#193): `claude mcp add --transport http --scope user
  * huntgry <url> --header "Authorization: Bearer <token>"`, run with `execFile` (no shell, so
- * nothing in the arguments is interpreted). A registration that already exists is removed
- * first, so "Add to Claude Code" also works after the token was regenerated. Nothing here puts
- * the token into a message: output and errors are scrubbed before anyone sees them.
+ * nothing in the arguments is interpreted). Huntgry's own earlier registration is replaced (so
+ * "Add to Claude Code" also works after the token was regenerated), a foreign one never is (see
+ * `addToClaudeCode`). Nothing here puts the token into a message: output and errors are
+ * scrubbed before anyone sees them. The CLI takes the header only as an argument, so the token
+ * is in the `claude` child's argument list while it runs (see the security model).
  * Electron-free; the runner is injected (the app passes `execFile`, tests a fake).
  */
 
@@ -23,7 +25,7 @@ export function addArgs(port: number, token: string, name = MCP_SERVER_NAME): st
   return ['mcp', 'add', '--transport', 'http', '--scope', 'user', name, mcpUrl(port), '--header', `Authorization: Bearer ${token}`]
 }
 
-export function removeArgs(name = MCP_SERVER_NAME): string[] {
+export function removeArgs(name: string = MCP_SERVER_NAME): string[] {
   return ['mcp', 'remove', '--scope', 'user', name]
 }
 
@@ -52,21 +54,106 @@ function failure(err: unknown, token: string): string {
   return text
 }
 
+/** Where a new registration is tried first, so a failed add never costs a working one. */
+export const PENDING_NAME = `${MCP_SERVER_NAME}-pending`
+
+export function getArgs(name = MCP_SERVER_NAME): string[] {
+  return ['mcp', 'get', name]
+}
+
+/** What `claude mcp get <name>` says about an existing registration. */
+export interface Registration {
+  /** `User config (…)`, `Local config (…)`, `Project config (…)`. */
+  scope: string
+  url: string
+}
+
+/** Parses `claude mcp get` output (`  Scope: …` and `  URL: …` lines). */
+export function parseRegistration(text: string): Registration | null {
+  const scope = /^\s*Scope:\s*(.+)$/m.exec(text)?.[1]?.trim()
+  const url = /^\s*URL:\s*(\S+)\s*$/m.exec(text)?.[1]
+  return scope && url ? { scope, url } : null
+}
+
+/** A registration Huntgry made: user scope, an HTTP URL on this Mac's loopback at `/mcp` (any port). */
+export function isOurs(r: Registration): boolean {
+  if (!/^user\b/i.test(r.scope)) return false
+  try {
+    const u = new URL(r.url)
+    return u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost') && u.pathname === '/mcp'
+  } catch {
+    return false
+  }
+}
+
+const COPY = 'Copy the command and run it in a terminal on this Mac instead.'
+
 /**
- * Runs `claude mcp remove` (ignored when there is nothing to remove) then `claude mcp add`.
+ * Registers Huntgry with Claude Code without ever leaving it worse off:
+ *
+ * 1. `claude mcp get huntgry`: an entry by that name that Huntgry did not make (another scope,
+ *    another URL) is left alone and reported; nothing is changed.
+ * 2. The new registration is added as `huntgry-pending` first. If that fails, nothing else
+ *    was touched and a previous `huntgry` keeps working.
+ * 3. Only then is Huntgry's own old `huntgry` removed and the new one added under `huntgry`,
+ *    and `huntgry-pending` removed. Should that last add fail, `huntgry-pending` stays
+ *    registered and working, and the message says so.
+ *
  * `claude` is the path `findClaude` resolved, or `null` when Claude Code was not found.
  */
 export async function addToClaudeCode(exec: Exec, claude: string | null, port: number, token: string): Promise<AddOutcome> {
-  if (!claude) return { ok: false, message: 'Claude Code was not found on this Mac. Copy the command and run it in a terminal.' }
+  if (!claude) return { ok: false, message: `Claude Code was not found on this Mac. ${COPY}` }
+  /** What Claude Code holds under `name`: nothing, Huntgry's own entry, or a refusal to touch it. */
+  const look = async (name: string): Promise<{ ours: boolean } | null | AddOutcome> => {
+    let text: string
+    try {
+      const { stdout, stderr } = await exec(claude, getArgs(name))
+      text = `${stdout}\n${stderr}`
+    } catch {
+      return null // no registration by that name
+    }
+    const found = parseRegistration(text)
+    if (!found) return { ok: false, message: `Claude Code already has an MCP server named "${name}" that Huntgry cannot read. Nothing was changed. Check it with claude mcp get ${name}.` }
+    if (!isOurs(found)) {
+      return {
+        ok: false,
+        message: `Claude Code already has a different MCP server named "${name}" (${scrub(found.scope, token)}, ${scrub(found.url, token)}). Nothing was changed: remove or rename it (claude mcp remove ${name}), then try again.`
+      }
+    }
+    return { ours: true }
+  }
+  const existing = await look(MCP_SERVER_NAME)
+  if (existing && 'message' in existing) return existing
+  const pending = await look(PENDING_NAME)
+  if (pending && 'message' in pending) return pending
+  if (pending) {
+    try {
+      await exec(claude, removeArgs(PENDING_NAME))
+    } catch {
+      // Already gone.
+    }
+  }
   try {
-    await exec(claude, removeArgs())
-  } catch {
-    // Not registered yet: nothing to replace.
+    await exec(claude, addArgs(port, token, PENDING_NAME))
+  } catch (err) {
+    return { ok: false, message: `Claude Code could not add Huntgry: ${failure(err, token)}. Nothing was changed. ${COPY}` }
+  }
+  if (existing) {
+    try {
+      await exec(claude, removeArgs())
+    } catch {
+      // Already gone: the add below decides.
+    }
   }
   try {
     await exec(claude, addArgs(port, token))
   } catch (err) {
-    return { ok: false, message: `Claude Code could not add Huntgry: ${failure(err, token)}. Copy the command and run it in a terminal instead.` }
+    return { ok: false, message: `Claude Code could not add Huntgry as "${MCP_SERVER_NAME}": ${failure(err, token)}. It is registered and working as "${PENDING_NAME}" instead.` }
+  }
+  try {
+    await exec(claude, removeArgs(PENDING_NAME))
+  } catch {
+    // A harmless duplicate; the next Add removes it.
   }
   return { ok: true, message: `Added "${MCP_SERVER_NAME}" to Claude Code for your user. Start a new Claude Code session and run /mcp to see it.` }
 }

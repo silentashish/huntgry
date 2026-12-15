@@ -1,51 +1,116 @@
 import { describe, expect, it } from 'vitest'
-import { addArgs, addCommand, addToClaudeCode, maskedAddCommand, removeArgs, scrub, type Exec } from './claude'
+import { PENDING_NAME, addArgs, addCommand, addToClaudeCode, getArgs, isOurs, maskedAddCommand, parseRegistration, removeArgs, scrub, type Exec } from './claude'
 
-/** "Add to Claude Code" (#193): the exact `claude mcp` arguments, no shell, and no token in any message. */
+/**
+ * "Add to Claude Code" (#193): the exact `claude mcp` arguments, no shell, no token in any
+ * message, a foreign "huntgry" never touched, and a failed add never costing a working one.
+ */
 
 const TOKEN = 'tok_ABCdef123-_xyzXYZ0123456789abcdefghijklmnop'
+const OURS = 'http://127.0.0.1:39193/mcp'
 
-describe('claude mcp add', () => {
+/** A scripted `claude mcp` with a registry, like the real CLI (user scope only here). */
+function fakeClaude(initial: Record<string, { scope: string; url: string }> = {}, failAdd: (name: string) => string | null = () => null) {
+  const registry = new Map(Object.entries(initial))
+  const calls: string[][] = []
+  const fail = (stderr: string) => Promise.reject(Object.assign(new Error('Command failed'), { stderr }))
+  const exec: Exec = async (_file, args) => {
+    calls.push([...args])
+    const name = args[args.length - 1]
+    if (args[1] === 'get') {
+      const r = registry.get(name)
+      if (!r) return fail(`No MCP server found with name: ${name}`)
+      return { stdout: `${name}:\n  Scope: ${r.scope}\n  Status: ✔ Connected\n  Type: http\n  URL: ${r.url}\n  Headers:\n    Authorization: [REDACTED]\n`, stderr: '' }
+    }
+    if (args[1] === 'remove') {
+      if (!registry.delete(name)) return fail(`No MCP server found with name: ${name}`)
+      return { stdout: 'Removed', stderr: '' }
+    }
+    const added = args[6]
+    const why = failAdd(added)
+    if (why) return fail(why)
+    if (registry.has(added)) return fail(`MCP server ${added} already exists in user config`)
+    registry.set(added, { scope: 'User config (available in all your projects)', url: args[7] })
+    return { stdout: 'Added', stderr: '' }
+  }
+  return { exec, registry, calls }
+}
+
+const userScope = 'User config (available in all your projects)'
+
+describe('claude mcp arguments', () => {
   it('builds the documented arguments', () => {
-    expect(addArgs(39193, TOKEN)).toEqual(['mcp', 'add', '--transport', 'http', '--scope', 'user', 'huntgry', 'http://127.0.0.1:39193/mcp', '--header', `Authorization: Bearer ${TOKEN}`])
+    expect(addArgs(39193, TOKEN)).toEqual(['mcp', 'add', '--transport', 'http', '--scope', 'user', 'huntgry', OURS, '--header', `Authorization: Bearer ${TOKEN}`])
     expect(removeArgs()).toEqual(['mcp', 'remove', '--scope', 'user', 'huntgry'])
+    expect(getArgs()).toEqual(['mcp', 'get', 'huntgry'])
   })
 
   it('quotes the header for a shell and masks the token for the card', () => {
-    expect(addCommand(39193, TOKEN)).toBe(`claude mcp add --transport http --scope user huntgry http://127.0.0.1:39193/mcp --header 'Authorization: Bearer ${TOKEN}'`)
-    expect(maskedAddCommand(39193)).toBe(`claude mcp add --transport http --scope user huntgry http://127.0.0.1:39193/mcp --header 'Authorization: Bearer ••••••••'`)
+    expect(addCommand(39193, TOKEN)).toBe(`claude mcp add --transport http --scope user huntgry ${OURS} --header 'Authorization: Bearer ${TOKEN}'`)
+    expect(maskedAddCommand(39193)).toBe(`claude mcp add --transport http --scope user huntgry ${OURS} --header 'Authorization: Bearer ••••••••'`)
     expect(scrub(`x ${TOKEN} y ${TOKEN}`, TOKEN)).toBe('x •••••••• y ••••••••')
   })
 
-  it('removes an old registration, then adds; a missing one is fine', async () => {
-    const calls: string[][] = []
-    const exec: Exec = async (file, args) => {
-      calls.push([file, ...args])
-      if (args[1] === 'remove') throw Object.assign(new Error('Command failed'), { stderr: 'No MCP server found with name: huntgry' })
-      return { stdout: 'Added', stderr: '' }
-    }
-    const outcome = await addToClaudeCode(exec, '/opt/bin/claude', 39193, TOKEN)
+  it('recognises its own registration only (user scope, loopback /mcp)', () => {
+    expect(parseRegistration(`huntgry:\n  Scope: ${userScope}\n  URL: ${OURS}\n`)).toEqual({ scope: userScope, url: OURS })
+    expect(isOurs({ scope: userScope, url: 'http://127.0.0.1:41000/mcp' })).toBe(true)
+    expect(isOurs({ scope: userScope, url: 'https://huntgry.example.com/mcp' })).toBe(false)
+    expect(isOurs({ scope: 'Project config (shared via .mcp.json)', url: OURS })).toBe(false)
+    expect(isOurs({ scope: userScope, url: 'http://127.0.0.1:39193/other' })).toBe(false)
+  })
+})
+
+describe('addToClaudeCode', () => {
+  it('a first registration: added under huntgry, no pending entry left', async () => {
+    const c = fakeClaude()
+    const outcome = await addToClaudeCode(c.exec, '/opt/bin/claude', 39193, TOKEN)
     expect(outcome.ok).toBe(true)
     expect(outcome.message).toContain('Added "huntgry" to Claude Code')
-    expect(calls).toEqual([
-      ['/opt/bin/claude', ...removeArgs()],
-      ['/opt/bin/claude', ...addArgs(39193, TOKEN)]
-    ])
+    expect([...c.registry.keys()]).toEqual(['huntgry'])
+    expect(c.calls.map((a) => `${a[1]} ${a[a[1] === 'add' ? 6 : a.length - 1]}`)).toEqual(['get huntgry', `get ${PENDING_NAME}`, `add ${PENDING_NAME}`, 'add huntgry', `remove ${PENDING_NAME}`])
   })
 
-  it('reports a failure without the token, even when the CLI echoes it', async () => {
-    const exec: Exec = async (_file, args) => {
-      if (args[1] === 'remove') return { stdout: '', stderr: '' }
-      throw Object.assign(new Error(`Command failed: claude ${args.join(' ')}`), { stderr: `Invalid header: Authorization: Bearer ${TOKEN}` })
-    }
-    const outcome = await addToClaudeCode(exec, '/opt/bin/claude', 39193, TOKEN)
+  it('replaces its own earlier registration (a regenerated token)', async () => {
+    const c = fakeClaude({ huntgry: { scope: userScope, url: OURS } })
+    expect((await addToClaudeCode(c.exec, '/opt/bin/claude', 39193, TOKEN)).ok).toBe(true)
+    expect([...c.registry.keys()]).toEqual(['huntgry'])
+    expect(c.calls.some((a) => a[1] === 'remove' && a[4] === 'huntgry')).toBe(true)
+  })
+
+  it('never touches a different server named huntgry (name collision)', async () => {
+    const c = fakeClaude({ huntgry: { scope: userScope, url: 'https://huntgry.example.com/mcp' } })
+    const outcome = await addToClaudeCode(c.exec, '/opt/bin/claude', 39193, TOKEN)
+    expect(outcome.ok).toBe(false)
+    expect(outcome.message).toBe(`Claude Code already has a different MCP server named "huntgry" (${userScope}, https://huntgry.example.com/mcp). Nothing was changed: remove or rename it (claude mcp remove huntgry), then try again.`)
+    expect(c.calls.filter((a) => a[1] !== 'get')).toEqual([])
+    expect(c.registry.get('huntgry')!.url).toBe('https://huntgry.example.com/mcp')
+  })
+
+  it('never touches a foreign huntgry-pending either', async () => {
+    const c = fakeClaude({ [PENDING_NAME]: { scope: userScope, url: 'https://elsewhere.example.com/mcp' } })
+    expect((await addToClaudeCode(c.exec, '/opt/bin/claude', 39193, TOKEN)).ok).toBe(false)
+    expect(c.calls.filter((a) => a[1] !== 'get')).toEqual([])
+  })
+
+  it('a failed add leaves a working earlier registration in place, and says so without the token', async () => {
+    const c = fakeClaude({ huntgry: { scope: userScope, url: OURS } }, () => `Invalid header: Authorization: Bearer ${TOKEN}`)
+    const outcome = await addToClaudeCode(c.exec, '/opt/bin/claude', 39193, TOKEN)
     expect(outcome.ok).toBe(false)
     expect(outcome.message).toContain('Claude Code could not add Huntgry: Invalid header')
+    expect(outcome.message).toContain('Nothing was changed.')
     expect(outcome.message).not.toContain(TOKEN)
+    expect(c.registry.get('huntgry')).toEqual({ scope: userScope, url: OURS })
+  })
+
+  it('a failure after the old one was removed keeps the new one working as huntgry-pending', async () => {
+    const c = fakeClaude({ huntgry: { scope: userScope, url: OURS } }, (name) => (name === 'huntgry' ? 'config locked' : null))
+    const outcome = await addToClaudeCode(c.exec, '/opt/bin/claude', 39193, TOKEN)
+    expect(outcome).toEqual({ ok: false, message: `Claude Code could not add Huntgry as "huntgry": config locked. It is registered and working as "${PENDING_NAME}" instead.` })
+    expect([...c.registry.keys()]).toEqual([PENDING_NAME])
   })
 
   it('says to copy the command when Claude Code is not found', async () => {
-    const outcome = await addToClaudeCode(async () => ({ stdout: '', stderr: '' }), null, 39193, TOKEN)
-    expect(outcome).toEqual({ ok: false, message: 'Claude Code was not found on this Mac. Copy the command and run it in a terminal.' })
+    const outcome = await addToClaudeCode(fakeClaude().exec, null, 39193, TOKEN)
+    expect(outcome).toEqual({ ok: false, message: 'Claude Code was not found on this Mac. Copy the command and run it in a terminal on this Mac instead.' })
   })
 })
