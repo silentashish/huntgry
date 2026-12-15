@@ -39,8 +39,10 @@ let applying: Promise<void> = Promise.resolve()
 
 const backendFor = (gateway: Gateway): McpBackend => ({
   command: (name, args) => gateway.local(MCP_CALLER, name, args),
-  jobs: () => gateway.localJobs(MCP_CALLER),
-  job: (id) => gateway.localJob(MCP_CALLER, id)
+  job: (id) => gateway.localJob(MCP_CALLER, id),
+  board: () => gateway.localBoard(MCP_CALLER),
+  move: (target, status) => gateway.localMove(MCP_CALLER, target, status),
+  open: (target) => gateway.localOpen(MCP_CALLER, target)
 })
 
 async function stopServer(): Promise<void> {

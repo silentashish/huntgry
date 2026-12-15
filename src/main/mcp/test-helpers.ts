@@ -1,7 +1,12 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Job } from '@shared/jobs-types'
+import { profileSignals } from '@shared/job-relevance'
+import { emptyProfile } from '@shared/master-profile'
+import type { OpenTarget } from '@shared/mcp-types'
+import { updateApplicationTracking } from '../applications/track'
+import { scanApplications } from '../applications/scan'
 import type { QueueState } from '@shared/queue-types'
 import type { RunSummary } from '@shared/runner-types'
 import { ProtocolError } from '@shared/remote'
@@ -27,6 +32,12 @@ export interface FakeDesktop {
   calls: string[]
   jobs: Job[]
   queue: QueueState
+  /** What `huntgry_open_job` asked the window to show, in order. */
+  opened: OpenTarget[]
+  /** Application ids Automation prepared (the Board's Ready to submit). */
+  readyToSubmit: string[]
+  /** Folder of the saved job `url:1`'s application (`backend-engineer/acme/url-1`). */
+  acmeFolder: string
   runs: RunSummary[]
   now: { value: number }
   auditLines(): Promise<Record<string, unknown>[]>
@@ -37,15 +48,33 @@ export interface FakeDesktop {
 const noPhones = { list: () => [], raiseLastSeq: () => undefined } as unknown as DeviceStore
 
 export const RUN_ID = '20261214-101500-a1b2c3'
+/** The application of saved job `url:1` (matched by posting URL), status generated: Ready to apply. */
+export const ACME_APP = 'backend-engineer/acme/url-1'
+/** An application with no saved job, status applied. */
+export const OMEGA_APP = 'designer/omega/x9'
+
+/** A real application folder: the markers `scanApplications` looks for, and optional tracking. */
+async function application(workspace: string, id: string, title: string, url: string, tracking?: Record<string, unknown>): Promise<string> {
+  const folder = join(workspace, ...id.split('/'))
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, 'job-description.md'), `# ${title}\n\n${url}\n`)
+  await writeFile(join(folder, 'resume.pdf'), '%PDF-1.4\n')
+  if (tracking) await writeFile(join(folder, 'huntgry.json'), JSON.stringify(tracking))
+  return folder
+}
 
 export async function fakeDesktop(opts: { openAudit?: (workspace: string) => AuditLog } = {}): Promise<FakeDesktop> {
   const workspace = await mkdtemp(join(tmpdir(), 'huntgry-mcp-ws-'))
   const calls: string[] = []
+  const opened: OpenTarget[] = []
+  const acmeFolder = await application(workspace, ACME_APP, 'Backend Engineer', 'https://jobs.example.com/1')
+  await application(workspace, OMEGA_APP, 'Product Designer', 'https://omega.example.com/9', { status: 'applied', appliedAt: '2026-12-01', notes: '' })
   const now = { value: Date.parse('2026-12-14T10:00:00.000Z') }
   const desk = {
     jobs: [job('url:1', { title: 'Backend Engineer', company: 'Acme', location: 'Berlin', salary: '€80k', tags: ['go'] }), job('indeed:2', { title: 'Data Engineer', company: 'Beta', tailoredAt: '2026-12-01T00:00:00.000Z' }), job('url:3', { title: 'Designer', company: 'Gamma', dismissed: true })],
     queue: queueState({ paused: false }),
-    runs: [run({ id: RUN_ID, status: 'waiting' })]
+    runs: [run({ id: RUN_ID, status: 'waiting' })],
+    readyToSubmit: [] as string[]
   }
   const record =
     <A extends unknown[], R>(name: string, body: (...args: A) => R) =>
@@ -116,6 +145,27 @@ export async function fakeDesktop(opts: { openAudit?: (workspace: string) => Aud
       reject: never('review.reject'),
       unreviewed: record('review.unreviewed', async () => 2)
     },
+    board: {
+      snapshot: record('board.snapshot', async (w: string) => ({
+        jobs: desk.jobs,
+        applications: (await scanApplications(w)).applications,
+        queue: desk.queue.items,
+        readyToSubmit: desk.readyToSubmit,
+        signals: profileSignals(emptyProfile())
+      })),
+      // The Board's own write (applications:update-tracking's path), then the refresh the app sends.
+      setApplicationStatus: record('board.setApplicationStatus', async (w: string, id: string, status: string) => {
+        await updateApplicationTracking(w, id, { status })
+        calls.push('board.refresh')
+      }),
+      setJobDismissed: record('board.setJobDismissed', async (_w: string, id: string, dismissed: boolean) => {
+        desk.jobs = desk.jobs.map((j) => (j.id === id ? { ...j, dismissed, ...(dismissed ? { dismissedAt: new Date(now.value).toISOString() } : {}) } : j))
+        calls.push('board.refresh')
+      }),
+      open: record('board.open', async (target: OpenTarget) => {
+        opened.push(target)
+      })
+    },
     transcripts: () => true,
     resolveHost: async (host) => (host === 'jobs.example.com' ? ['93.184.216.34'] : ['127.0.0.1']),
     now: () => now.value
@@ -125,7 +175,21 @@ export async function fakeDesktop(opts: { openAudit?: (workspace: string) => Aud
     workspace,
     services,
     gateway,
-    backend: { command: (name, args) => gateway.local(MCP_CALLER, name, args), jobs: () => gateway.localJobs(MCP_CALLER), job: (id) => gateway.localJob(MCP_CALLER, id) },
+    backend: {
+      command: (name, args) => gateway.local(MCP_CALLER, name, args),
+      job: (id) => gateway.localJob(MCP_CALLER, id),
+      board: () => gateway.localBoard(MCP_CALLER),
+      move: (target, status) => gateway.localMove(MCP_CALLER, target, status),
+      open: (target) => gateway.localOpen(MCP_CALLER, target)
+    },
+    opened,
+    acmeFolder,
+    get readyToSubmit() {
+      return desk.readyToSubmit
+    },
+    set readyToSubmit(ids: string[]) {
+      desk.readyToSubmit = ids
+    },
     calls,
     get jobs() {
       return desk.jobs

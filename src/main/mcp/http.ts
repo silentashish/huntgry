@@ -135,8 +135,10 @@ function tracked(backend: McpBackend, inFlight: Set<Promise<unknown>>): McpBacke
   }
   return {
     command: (name, args) => track(backend.command(name, args)),
-    jobs: () => track(backend.jobs()),
-    job: (id) => track(backend.job(id))
+    job: (id) => track(backend.job(id)),
+    board: () => track(backend.board()),
+    move: (target, status) => track(backend.move(target, status)),
+    open: (target) => track(backend.open(target))
   }
 }
 

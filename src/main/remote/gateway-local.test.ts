@@ -235,3 +235,30 @@ describe('Gateway.local: the phone redelivery index', () => {
     expect((await d.auditLines()).filter((l) => l.deviceId === MCP_CALLER.id)).toHaveLength(20)
   })
 })
+
+describe('Gateway.local: the Board (#193 added scope)', () => {
+  it('at most 20 Board moves a minute per caller; a no-op move does not count', async () => {
+    const statuses = ['applied', 'interviewing'] as const
+    for (let i = 0; i < 20; i++) expect((await d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, statuses[i % 2])).changed).toBe(true)
+    // Already there: no write, so not limited.
+    expect((await d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, 'interviewing')).changed).toBe(false)
+    const limited = await refusal(d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, 'offer'))
+    expect(limited).toMatchObject({ code: 'rate-limited', message: 'At most 20 Board moves a minute.' })
+    d.now.value += 60_001
+    expect((await d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, 'offer')).changed).toBe(true)
+  })
+
+  it('answers unsupported without a board service, and refuses a target that is both or neither', async () => {
+    expect((await refusal(d.gateway.localMove(MCP_CALLER, { jobId: 'url:1', applicationId: 'x/y/z' }, 'applied'))).message).toBe('Give a saved job id or an application id (one of them).')
+    d.services.board = undefined
+    expect((await refusal(d.gateway.localBoard(MCP_CALLER))).code).toBe('unsupported')
+    expect((await refusal(d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, 'applied'))).code).toBe('unsupported')
+    expect((await refusal(d.gateway.localOpen(MCP_CALLER, { jobId: 'url:1' }))).code).toBe('unsupported')
+  })
+
+  it('opening a job is a read: rate-limited, an unknown job an audited refusal, nothing written', async () => {
+    expect(await d.gateway.localOpen(MCP_CALLER, { jobId: 'indeed:2' })).toMatchObject({ page: 'jobs', jobId: 'indeed:2' })
+    await refusal(d.gateway.localOpen(MCP_CALLER, { jobId: 'url:nope' }))
+    expect((await d.auditLines()).map((l) => [l.name, l.ok])).toEqual([['board.open', false]])
+  })
+})

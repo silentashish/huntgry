@@ -4,7 +4,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { job } from '../remote/test-helpers'
-import { fakeDesktop, RUN_ID, type FakeDesktop } from './test-helpers'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { ACME_APP, OMEGA_APP, fakeDesktop, RUN_ID, type FakeDesktop } from './test-helpers'
 import { DESCRIPTION_CHARS, TOOL_NAMES, filterJobs, projectJobDetail, registerTools, type McpBackend } from './tools'
 
 /**
@@ -36,7 +38,7 @@ describe('tool list', () => {
   it('lists exactly the v1 tools with correct annotations', async () => {
     const { tools } = await client.listTools()
     expect(tools.map((t) => t.name).sort()).toEqual([...TOOL_NAMES].sort())
-    const reads = ['huntgry_status', 'huntgry_list_jobs', 'huntgry_get_job', 'huntgry_list_runs', 'huntgry_get_run', 'huntgry_queue', 'huntgry_list_reviews', 'huntgry_get_review']
+    const reads = ['huntgry_status', 'huntgry_list_jobs', 'huntgry_get_job', 'huntgry_list_runs', 'huntgry_get_run', 'huntgry_queue', 'huntgry_list_reviews', 'huntgry_get_review', 'huntgry_list_applications']
     for (const t of tools) {
       const a = t.annotations!
       expect(a.destructiveHint, t.name).toBe(false)
@@ -51,7 +53,13 @@ describe('tool list', () => {
     expect(byName.huntgry_queue_pause.annotations).toMatchObject({ idempotentHint: true, openWorldHint: false })
     expect(byName.huntgry_tailor_job.inputSchema.required).toEqual(['jobIds'])
     expect(byName.huntgry_reply_to_run.inputSchema.required).toEqual(expect.arrayContaining(['runId', 'text']))
-    expect(Object.keys(byName.huntgry_list_jobs.inputSchema.properties ?? {}).sort()).toEqual(['limit', 'query', 'status'])
+    expect(Object.keys(byName.huntgry_list_jobs.inputSchema.properties ?? {}).sort()).toEqual(['boardStatus', 'limit', 'query', 'status'])
+    expect(byName.huntgry_list_applications.annotations).toMatchObject({ readOnlyHint: true })
+    expect(byName.huntgry_set_job_status.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false })
+    expect(byName.huntgry_set_job_status.inputSchema.required).toEqual(['status'])
+    expect(byName.huntgry_open_job.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false })
+    // Every tool that acts on a picked item tells Claude to confirm the pick from the numbered list first.
+    for (const name of ['huntgry_set_job_status', 'huntgry_open_job', 'huntgry_tailor_job', 'huntgry_reply_to_run']) expect(byName[name].description, name).toContain('confirm which item they mean')
   })
 
   it('offers no review decision, pipeline, cancel, stop or delete tool', async () => {
@@ -176,9 +184,17 @@ describe('review ids', () => {
         if (name === 'review.get' && (args as { applicationId: string }).applicationId === long) return review
         throw new Error(`unexpected ${name}`)
       },
-      jobs: async () => [],
       job: async () => {
         throw new Error('unexpected job')
+      },
+      board: async () => {
+        throw new Error('unexpected board')
+      },
+      move: async () => {
+        throw new Error('unexpected move')
+      },
+      open: async () => {
+        throw new Error('unexpected open')
       }
     }
     const server = new McpServer({ name: 'huntgry', version: 'test' })
@@ -194,6 +210,146 @@ describe('review ids', () => {
     const tooLong = (await c.callTool({ name: 'huntgry_get_review', arguments: { applicationId: 'x'.repeat(601) } })) as CallToolResult
     expect(tooLong.isError).toBe(true)
     await c.close()
+  })
+})
+
+describe('Board status (#193 added scope, AC 7)', () => {
+  it('huntgry_list_jobs numbers the jobs and shows each one’s Board status, applied date and match score', async () => {
+    const r = await call('huntgry_list_jobs', { status: 'all' })
+    const jobs = (r.structuredContent as { jobs: { n: number; id: string; board: { boardStatus: string; columnLabel: string; applicationId?: string; matchScore?: number } }[] }).jobs
+    expect(jobs.map((j) => [j.n, j.id, j.board.boardStatus, j.board.columnLabel])).toEqual([
+      [1, 'url:1', 'generated', 'Ready to apply'],
+      [2, 'indeed:2', 'not-started', 'To do'],
+      [3, 'url:3', 'archived', 'Archived']
+    ])
+    expect(jobs[0].board.applicationId).toBe(ACME_APP)
+    expect(typeof jobs[0].board.matchScore).toBe('number')
+    expect(text(r)).toMatch(/^1\. Backend Engineer · Acme · Berlin \[url:1\]\n {3}Ready to apply · match ≈?\d+/m)
+    expect(text(r)).toMatch(/^2\. Data Engineer/m)
+  })
+
+  it('the boardStatus filter', async () => {
+    const ids = async (boardStatus: string) => ((await call('huntgry_list_jobs', { boardStatus })).structuredContent as { jobs: { id: string }[] }).jobs.map((j) => j.id)
+    expect(await ids('generated')).toEqual(['url:1'])
+    expect(await ids('not-started')).toEqual(['indeed:2'])
+    expect(await ids('archived')).toEqual(['url:3'])
+    expect(await ids('applied')).toEqual([])
+  })
+
+  it('huntgry_get_job carries the Board line', async () => {
+    const r = await call('huntgry_get_job', { jobId: 'url:1' })
+    expect(text(r)).toContain(`Board: Ready to apply`)
+    expect(text(r)).toContain(`[application ${ACME_APP}]`)
+    expect(r.structuredContent).toMatchObject({ board: { boardStatus: 'generated', applicationId: ACME_APP } })
+  })
+
+  it('huntgry_list_applications is the Board, column by column, numbered, with an application that has no saved job', async () => {
+    const r = await call('huntgry_list_applications')
+    const columns = (r.structuredContent as { columns: { id: string; cards: { n: number; title: string; appliedAt?: string; applicationId?: string; jobId?: string }[] }[] }).columns
+    const where = Object.fromEntries(columns.flatMap((c) => c.cards.map((card) => [card.jobId ?? card.applicationId, [c.id, card.n]])))
+    expect(where['url:1']?.[0]).toBe('ready')
+    expect(where['indeed:2']?.[0]).toBe('todo')
+    expect(where[OMEGA_APP]?.[0]).toBe('applied')
+    expect(columns.find((c) => c.id === 'applied')!.cards[0]).toMatchObject({ applicationId: OMEGA_APP, appliedAt: '2026-12-01' })
+    expect(text(r)).toMatch(/^Applied \(1\):\n\d+\. Product Designer · Omega \[application designer\/omega\/x9\] · applied 2026-12-01/m)
+    // Numbers run 1…n over the whole Board.
+    const numbers = columns.flatMap((c) => c.cards.map((card) => card.n))
+    expect(numbers).toEqual(numbers.map((_, i) => i + 1))
+  })
+})
+
+describe('huntgry_set_job_status (AC 8)', () => {
+  const tracking = async () => JSON.parse(await readFile(join(d.acmeFolder, 'huntgry.json'), 'utf8')) as Record<string, unknown>
+
+  it('moves an application like the Board: the same huntgry.json fields, applied date set, audited, the Board refreshed', async () => {
+    const r = await call('huntgry_set_job_status', { jobId: 'url:1', status: 'applied' })
+    expect(r.isError).toBeFalsy()
+    const today = new Date().toISOString().slice(0, 10)
+    expect(text(r)).toBe(`Moved Backend Engineer · Acme from Ready to apply to Applied. Applied ${today}.`)
+    const t = await tracking()
+    expect(Object.keys(t).sort()).toEqual(['appliedAt', 'notes', 'status', 'statusChangedAt'])
+    expect(t).toMatchObject({ status: 'applied', appliedAt: today, notes: '' })
+    expect(d.calls).toContain('board.setApplicationStatus')
+    expect(d.calls).toContain('board.refresh')
+    const lines = await d.auditLines()
+    expect(lines.map((l) => [l.deviceId, l.name, l.started ? 'started' : l.ok])).toEqual([
+      ['claude-mcp', 'board.move', 'started'],
+      ['claude-mcp', 'board.move', true]
+    ])
+    expect(lines[0].detail).toEqual({ jobId: 'url:1', applicationId: ACME_APP, from: 'ready', to: 'applied' })
+
+    // Idempotent: again is no write and no audit entry.
+    const again = await call('huntgry_set_job_status', { jobId: 'url:1', status: 'applied' })
+    expect(again.structuredContent).toMatchObject({ changed: false })
+    expect(text(again)).toBe('Backend Engineer · Acme is already in Applied; nothing changed.')
+    expect(await d.auditLines()).toHaveLength(2)
+
+    const interviewing = await call('huntgry_set_job_status', { jobId: 'url:1', status: 'interviewing' })
+    expect(interviewing.isError).toBeFalsy()
+    expect((await tracking()).appliedAt).toBe(today)
+  })
+
+  it('refuses a move the Board refuses, with the columns it can go to (audited)', async () => {
+    await call('huntgry_set_job_status', { jobId: 'url:1', status: 'applied' })
+    const back = await call('huntgry_set_job_status', { jobId: 'url:1', status: 'not-started' })
+    expect(back.isError).toBe(true)
+    expect(text(back)).toBe('On the Board, "Backend Engineer" cannot move from Applied to To do. It can move to: Ready to apply, Interviewing, Offer, Rejected, Archived.')
+    const saved = await call('huntgry_set_job_status', { jobId: 'indeed:2', status: 'applied' })
+    expect(text(saved)).toBe('On the Board, "Data Engineer" cannot move from To do to Applied. It can move to: Archived.')
+    const lines = await d.auditLines()
+    expect(lines.filter((l) => !l.started && l.ok === false).map((l) => l.name)).toEqual(['board.move', 'board.move'])
+  })
+
+  it('a card Automation prepared (Ready to submit) can only be archived or rejected, like on the Board', async () => {
+    d.readyToSubmit = [ACME_APP]
+    const r = await call('huntgry_set_job_status', { jobId: 'url:1', status: 'applied' })
+    expect(text(r)).toBe('On the Board, "Backend Engineer" cannot move from Ready to submit to Applied. It can move to: Rejected, Archived.')
+  })
+
+  it('archives and restores a saved job with no application (the Board’s dismiss)', async () => {
+    expect(text(await call('huntgry_set_job_status', { jobId: 'indeed:2', status: 'archived' }))).toBe('Moved Data Engineer · Beta from To do to Archived.')
+    expect(d.jobs.find((j) => j.id === 'indeed:2')!.dismissed).toBe(true)
+    expect(text(await call('huntgry_set_job_status', { jobId: 'url:3', status: 'not-started' }))).toBe('Moved Designer · Gamma from Archived to To do.')
+    expect(d.jobs.find((j) => j.id === 'url:3')!.dismissed).toBe(false)
+  })
+
+  it('moves an application with no saved job by its application id', async () => {
+    const r = await call('huntgry_set_job_status', { applicationId: OMEGA_APP, status: 'interviewing' })
+    expect(text(r)).toBe('Moved Product Designer · Omega from Applied to Interviewing.')
+  })
+
+  it('refuses unknown jobs, applications and statuses with the app’s messages', async () => {
+    expect(text(await call('huntgry_set_job_status', { jobId: 'url:nope', status: 'applied' }))).toBe('No saved job has this id. List the jobs with huntgry_list_jobs.')
+    expect(text(await call('huntgry_set_job_status', { applicationId: 'a/b/c', status: 'applied' }))).toBe('No application has this id. List them with huntgry_list_applications.')
+    expect(text(await call('huntgry_set_job_status', { status: 'applied' }))).toBe('Give a saved job id or an application id (one of them).')
+    expect((await call('huntgry_set_job_status', { jobId: 'url:1', status: 'hired' })).isError).toBe(true)
+    // Past the schema, the gateway refuses it too.
+    await expect(d.gateway.localMove({ id: 'claude-mcp', name: 'Claude (MCP)' }, { jobId: 'url:1' }, 'hired')).rejects.toThrow('Unknown status. Use one of: not-started, generated, applied, interviewing, offer, rejected, archived.')
+  })
+})
+
+describe('huntgry_open_job (AC 9)', () => {
+  it('opens a job with an application on the Board, and a saved job in the Saved drawer', async () => {
+    const board = await call('huntgry_open_job', { jobId: 'url:1' })
+    expect(text(board)).toBe('Opened Backend Engineer · Acme in Huntgry (its card on the Board).')
+    const saved = await call('huntgry_open_job', { jobId: 'indeed:2' })
+    expect(text(saved)).toBe('Opened Data Engineer · Beta in Huntgry (its drawer on Jobs → Saved).')
+    await call('huntgry_open_job', { applicationId: OMEGA_APP })
+    expect(d.opened).toEqual([
+      { page: 'board', applicationId: ACME_APP },
+      { page: 'jobs', jobId: 'indeed:2' },
+      { page: 'board', applicationId: OMEGA_APP }
+    ])
+    const missing = await call('huntgry_open_job', { jobId: 'url:nope' })
+    expect(missing.isError).toBe(true)
+    expect(d.opened).toHaveLength(3)
+  })
+})
+
+describe('numbered lists (AC 9)', () => {
+  it('runs, the queue and reviews are numbered', async () => {
+    expect(text(await call('huntgry_list_runs'))).toMatch(/^1\. /)
+    expect(text(await call('huntgry_queue'))).toMatch(/\n1\. /)
   })
 })
 
