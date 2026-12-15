@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { bearerMatches, fromBrowser, isLoopbackHost, startMcpHttpServer, type McpHttpServer } from './http'
+import { MAX_ACTIVE_REQUESTS, bearerMatches, fromBrowser, isLoopbackHost, startMcpHttpServer, type McpHttpServer } from './http'
 import { newToken } from './token'
 import { fakeDesktop, type FakeDesktop } from './test-helpers'
 import { TOOL_NAMES } from './tools'
@@ -188,5 +188,110 @@ describe('listening', () => {
     expect((err as NodeJS.ErrnoException).code).toBe('ECONNREFUSED')
     // A second close (afterEach) is harmless.
     server = { port, url: '', close: async () => undefined }
+  })
+})
+
+describe('admission, budget and shutdown', () => {
+  /** A request whose body is sent in two parts; `between` runs after the first part arrived. */
+  function slowPost(target: McpHttpServer, bearer: string, between: () => Promise<void> | void): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const body = JSON.stringify(INIT)
+      const req = request(
+        { host: '127.0.0.1', port: target.port, method: 'POST', path: '/mcp', headers: { host: `127.0.0.1:${target.port}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${bearer}`, 'content-length': String(Buffer.byteLength(body)) } },
+        (res) => {
+          res.resume()
+          res.on('end', () => resolve(res.statusCode ?? 0))
+        }
+      )
+      req.on('error', reject)
+      req.write(body.slice(0, 10))
+      setTimeout(() => {
+        void Promise.resolve(between()).then(() => req.end(body.slice(10)))
+      }, 50)
+    })
+  }
+
+  it('checks the token again once the body arrived: a rotation during receipt refuses the call', async () => {
+    const old = token!
+    expect(await slowPost(server, old, () => undefined)).toBe(200)
+    expect(await slowPost(server, old, () => void (token = newToken()))).toBe(401)
+  })
+
+  it('closes the connection of a refusal, and logs a flood of refusals once', async () => {
+    const refused = await raw({ headers: { authorization: 'Bearer wrong' } })
+    expect(refused.headers.connection).toBe('close')
+    for (let i = 0; i < 5; i++) await raw({ headers: { authorization: 'Bearer wrong' } })
+    expect(logs.filter((l) => l.startsWith('refused a request without the right token'))).toHaveLength(1)
+  })
+
+  it('handles at most MAX_ACTIVE_REQUESTS at once and answers 503 to the rest', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const slow = await startMcpHttpServer({
+      backend: { ...d.backend, command: async (name, args) => (await gate, d.backend.command(name, args)) },
+      token: () => token,
+      port: 0,
+      version: 'test',
+      log: () => undefined
+    })
+    const call = (i: number) =>
+      new Promise<number>((resolve, reject) => {
+        const body = JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'huntgry_queue', arguments: {} } })
+        const req = request({ host: '127.0.0.1', port: slow.port, method: 'POST', path: '/mcp', agent: false, headers: { host: `127.0.0.1:${slow.port}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token}`, 'mcp-protocol-version': '2025-06-18' } }, (res) => {
+          res.resume()
+          res.on('end', () => resolve(res.statusCode ?? 0))
+        })
+        req.on('error', reject)
+        req.end(body)
+      })
+    const held = Array.from({ length: MAX_ACTIVE_REQUESTS }, (_, i) => call(i))
+    await new Promise((r) => setTimeout(r, 100))
+    expect(await call(99)).toBe(503)
+    release()
+    expect(await Promise.all(held)).toEqual(Array(MAX_ACTIVE_REQUESTS).fill(200))
+    await slow.close()
+  })
+
+  it('close() waits for an admitted write to settle through its audit outcome, then nothing listens', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let entered!: () => void
+    const inGateway = new Promise<void>((r) => (entered = r))
+    const setPaused = d.services.queue.setPaused
+    // The write is paused at the service boundary: after its write-ahead audit entry, before the service ran.
+    d.services.queue.setPaused = async (w, paused) => {
+      entered()
+      await gate
+      return setPaused(w, paused)
+    }
+    const client = new Client({ name: 'it', version: '1' })
+    await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }))
+    const pending = client.callTool({ name: 'huntgry_queue_pause', arguments: {} }).catch(() => null)
+    await inGateway
+    let closed = false
+    const closing = server.close().then(() => (closed = true))
+    await new Promise((r) => setTimeout(r, 100))
+    expect(closed).toBe(false)
+    expect((await d.auditLines()).map((l) => (l.started ? 'started' : l.ok))).toEqual(['started'])
+    release()
+    await closing
+    expect(closed).toBe(true)
+    expect((await d.auditLines()).map((l) => (l.started ? 'started' : l.ok))).toEqual(['started', true])
+    expect(d.queue.paused).toBe(true)
+    await pending
+    await client.close().catch(() => undefined)
+    expect(((await raw({}).catch((e: NodeJS.ErrnoException) => e)) as NodeJS.ErrnoException).code).toBe('ECONNREFUSED')
+  })
+
+  it('close() gives up on a call that never settles after drainMs', async () => {
+    const stuck = await startMcpHttpServer({ backend: { ...d.backend, command: () => new Promise(() => undefined) }, token: () => token, port: 0, version: 'test', log: () => undefined, drainMs: 100 })
+    const client = new Client({ name: 'it', version: '1' })
+    await client.connect(new StreamableHTTPClientTransport(new URL(stuck.url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }))
+    void client.callTool({ name: 'huntgry_queue', arguments: {} }).catch(() => null)
+    await new Promise((r) => setTimeout(r, 50))
+    const t0 = Date.now()
+    await stuck.close()
+    expect(Date.now() - t0).toBeLessThan(2000)
+    await client.close().catch(() => undefined)
   })
 })
