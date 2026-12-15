@@ -42,7 +42,7 @@ import { pipelineTailor } from './tailor'
 const workspace = async () => (await requireCurrentWorkspace()).path
 
 /** The workspace's own master profile as selection signals (not whichever profile is open in the editor). */
-async function signalsOf(ws: string) {
+export async function signalsOf(ws: string) {
   const inspection = await inspectWorkspace(ws)
   if (!inspection.masterProfile) throw new Error('This workspace has no master profile.')
   return profileSignals((await readProfile(join(inspection.path, inspection.masterProfile))).profile)

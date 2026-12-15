@@ -10,6 +10,7 @@ import { graph } from './graph'
 import { insights } from './insights'
 import { runner } from './runner'
 import { jobs } from './jobs'
+import { mcp } from './mcp'
 import { pipeline } from './pipeline'
 import { queue } from './queue'
 import { review } from './review'
@@ -35,6 +36,7 @@ const api: HuntgryApi = {
   pipeline,
   automation,
   remote,
+  mcp,
   on
 }
 

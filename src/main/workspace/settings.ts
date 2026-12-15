@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import type { PricingOverrides } from '@shared/pricing'
 
@@ -23,6 +24,8 @@ export interface AppSettings {
    * the command TTLs (seconds) default to 2 h for costly commands and 24 h for the rest (read through `remote/settings.ts`).
    */
   remote?: { enabled?: boolean; notificationDetails?: boolean; transcripts?: boolean; costlyTtlSeconds?: number; defaultTtlSeconds?: number }
+  /** Settings → Claude (MCP) (#193): the local MCP server is off unless enabled; read through `mcp/settings.ts`. */
+  mcp?: { enabled?: boolean; port?: number }
   /** Settings → Pricing (#44): prices the user changed or added; the bundled table fills in the rest. */
   pricing?: PricingOverrides
   /** Apply (#71): pick remembered answers in dropdowns and button groups automatically; on unless set to false. */
@@ -45,13 +48,35 @@ export async function loadSettings(file: string): Promise<AppSettings> {
   }
 }
 
+/** One write at a time per settings file: concurrent read–merge–writes would drop each other's patches. */
+const writes = new Map<string, Promise<unknown>>()
+
 /**
- * Merges `patch` into the stored settings. Written to a temp file and renamed
- * over the original, so a crash mid-write never leaves a truncated file.
+ * Runs `update` on the stored settings and writes what it returns, serialized with every other
+ * `saveSettings` / `updateSettings` on the same file in this process: the read, the merge and
+ * the write are one step, so two Settings changes at once cannot lose either. Written to a
+ * temp file (unique per write) and renamed over the original, so a crash mid-write never leaves
+ * a truncated file.
  */
+export function updateSettings(file: string, update: (current: AppSettings) => AppSettings): Promise<AppSettings> {
+  const run = async () => {
+    const next = update(await loadSettings(file))
+    const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+    await writeFile(tmp, JSON.stringify(next, null, 2), 'utf8')
+    await rename(tmp, file)
+    return next
+  }
+  const previous = writes.get(file) ?? Promise.resolve()
+  const next = previous.then(run, run)
+  const settled = next.catch(() => undefined)
+  writes.set(file, settled)
+  void settled.then(() => {
+    if (writes.get(file) === settled) writes.delete(file)
+  })
+  return next
+}
+
+/** Merges `patch` into the stored settings (see `updateSettings`). */
 export async function saveSettings(file: string, patch: AppSettings): Promise<void> {
-  const next = { ...(await loadSettings(file)), ...patch }
-  const tmp = `${file}.${process.pid}.tmp`
-  await writeFile(tmp, JSON.stringify(next, null, 2), 'utf8')
-  await rename(tmp, file)
+  await updateSettings(file, (current) => ({ ...current, ...patch }))
 }

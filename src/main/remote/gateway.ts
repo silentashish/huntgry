@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
 import type { Job } from '@shared/jobs-types'
@@ -13,6 +13,7 @@ import {
   requireCommandEnvelope,
   requireFileChunk,
   requireFresh,
+  requireCommand,
   requireNextSeq,
   requireRemoteJob,
   requireWorkspace,
@@ -52,6 +53,11 @@ import { AuditLog, type Known } from './audit'
 import type { DeviceRecord, DeviceStore } from './devices'
 import { projectJob, projectJobsPage, projectPipeline, projectQueue, NO_RUN, projectReviewDetail, projectReviewReframings, projectReviewItem, projectReviewList, projectRun, projectRunPage, projectRunsPage, projectStatus, safeText } from './project'
 import type { WorkspaceIdentity } from './workspace'
+import { appOf, boardInfo, boardOf, cardFor, planMove, requireBoardStatus, type BoardInfo, type BoardSnapshot, type BoardStatus } from './board-view'
+import { BOARD_COLUMN_LABEL } from '@shared/board'
+import type { ApplicationStatus } from '@shared/applications-types'
+import type { OpenOutcome, OpenTarget } from '@shared/mcp-types'
+import { JOB_ID_PATTERN } from '@shared/jobs-types'
 
 /**
  * The remote gateway (ADR-0001, "One command round trip", "Commit order on the desktop"):
@@ -131,6 +137,20 @@ export interface GatewayServices {
     /** Results waiting for review whose run is done with them (the status count). */
     unreviewed(workspace: string): Promise<number>
   }
+  /**
+   * The Board for local callers (#193, owner's added scope). `snapshot` loads what the Board page
+   * loads; the two writes are the Board's own moves (`moveFor`): an application's status through
+   * `updateTracking` (as `applications:update-tracking` does), a saved job's dismissed flag through
+   * `updateJob` (as `jobs:update` does). Each write tells open windows to reload the Board.
+   * `open` focuses the window and shows one job (Saved drawer) or application (Board card).
+   * Absent: the board commands answer `unsupported`.
+   */
+  board?: {
+    snapshot(workspace: string): Promise<BoardSnapshot>
+    setApplicationStatus(workspace: string, applicationId: string, status: ApplicationStatus): Promise<void>
+    setJobDismissed(workspace: string, jobId: string, dismissed: boolean): Promise<void>
+    open(target: OpenTarget): Promise<OpenOutcome>
+  }
   /** Transcripts may be sent to phones (Settings, default on). */
   transcripts(): boolean
   /** Settings' command TTLs in seconds (default `COMMAND_TTL_SECONDS`: 2 h costly, 24 h the rest). */
@@ -178,6 +198,59 @@ const RATE = {
 const REVIEW_COMMANDS: readonly RemoteCommandName[] = ['review.list', 'review.get', 'review.approve', 'review.rerun', 'review.discard', 'review.reframings', 'review.reject']
 const PIPELINE_COMMANDS: readonly RemoteCommandName[] = ['pipeline.start', 'pipeline.pause', 'pipeline.resume', 'pipeline.stop']
 const UNSUPPORTED = 'Pipelines and reviews are not available on this Mac yet. Update Huntgry.'
+
+/**
+ * A caller on this Mac that is not a paired phone (#193: Claude through the local MCP server).
+ * It reaches the same dispatch, validators, rate limits and audit log as a phone, keyed by `id`
+ * (the audit's `deviceId`), but only for `LOCAL_COMMANDS`.
+ */
+export interface LocalCaller {
+  /** Written to the audit log as `deviceId`; never a phone's id (phones get UUIDs). */
+  id: string
+  /** What Settings → Remote control's audit log shows for it. */
+  name: string
+}
+
+/** Claude through the local MCP server (#193). */
+export const MCP_CALLER: LocalCaller = { id: 'claude-mcp', name: 'Claude (MCP)' }
+
+/**
+ * What a local caller may run: reads, adding a job by URL, enqueueing tailoring runs, pausing
+ * the queue and replying to a run. Never a review decision (approve, re-run, discard, reject),
+ * the unattended pipeline, cancelling or retrying queue items, stopping runs, files or
+ * notification settings: human decisions stay in the app and on the phone.
+ */
+export const LOCAL_COMMANDS = [
+  'status.get',
+  'queue.get',
+  'queue.setPaused',
+  'queue.enqueue',
+  'jobs.list',
+  'jobs.addUrl',
+  'runs.list',
+  'run.get',
+  'run.reply',
+  'review.list',
+  'review.get'
+] as const satisfies readonly RemoteCommandName[]
+export type LocalCommandName = (typeof LOCAL_COMMANDS)[number]
+
+const NO_WORKSPACE = 'No workspace is open in Huntgry. Open one in the app first.'
+const NO_SUCH_JOB = 'No saved job has this id. List the jobs with huntgry_list_jobs.'
+const NOT_RUN_NO_AUDIT = 'Huntgry could not write its audit log, so the command was not run.'
+const OUTCOME_NOT_RECORDED = 'The command ran, but Huntgry could not record its outcome in the audit log. Check the app before you try again.'
+const NO_BOARD = 'The Board is not available on this Mac yet. Update Huntgry.'
+const SHUTTING_DOWN = 'Huntgry is turning the MCP server off; this command was not run.'
+const CARD_CHANGED = 'The card changed on the Board while this move was waiting, so nothing was written'
+/** Window actions (`huntgry_open_job`, #193): one every 2 s per caller; the same job again within 10 s is answered, not repeated. */
+const OPEN_COOLDOWN_MS = 2_000
+const OPEN_COALESCE_MS = 10_000
+const NO_SUCH_APPLICATION = 'No application has this id. List them with huntgry_list_applications.'
+/** Board moves by a local caller (#193): at most 20 a minute. */
+const LOCAL_MOVES_PER_MINUTE = 20
+/** `jobs.addUrl` for a local caller (#193): one fetch at a time, at most 6 a minute. */
+const LOCAL_FETCH = { concurrent: 1, perMinute: 6 } as const
+const NOT_LOCAL = 'This command is not available here. Use the Huntgry app or your phone.'
 
 /** Revisions remembered per device (a phone looks at a few results, not hundreds). */
 const SERVED_PER_DEVICE = 64
@@ -280,6 +353,48 @@ export class SimulatedCrash extends Error {
     super(`simulated crash at ${step}`)
     this.name = 'SimulatedCrash'
   }
+}
+
+/** Whoever sent a command: a paired phone's record, or a local caller (`sid` = `local`). */
+type Caller = Pick<DeviceRecord, 'id' | 'sid'>
+
+/** What a Board move answers; `refreshed: false` when the Board could not be read back (the move itself is done). */
+export interface MoveResult {
+  before: BoardInfo
+  after: BoardInfo
+  changed: boolean
+  refreshed: boolean
+}
+
+/** What opening a job answers: where, what the window did, and the card. `repeated`: answered from the same request seconds ago. */
+export type OpenResult = OpenTarget & { outcome: OpenOutcome; info: BoardInfo; repeated?: true }
+
+/** `{ jobId }` or `{ applicationId }`, exactly one, each a bounded non-empty string. */
+/**
+ * A saved job id as the desktop accepts it (`JOB_ID_PATTERN`, the same check `jobs:update` makes):
+ * the ids the list tools show can always be passed back, whatever their length.
+ */
+export function requireSavedJobId(v: unknown): string {
+  if (typeof v !== 'string' || !JOB_ID_PATTERN.test(v)) throw new ProtocolError('invalid', 'Give a saved job id as huntgry_list_jobs shows it.')
+  return v
+}
+
+function requireTarget(v: unknown): { jobId?: string; applicationId?: string } {
+  const t = (typeof v === 'object' && v !== null ? v : {}) as Record<string, unknown>
+  const jobId = typeof t.jobId === 'string' && JOB_ID_PATTERN.test(t.jobId) ? t.jobId : undefined
+  const applicationId = typeof t.applicationId === 'string' && t.applicationId && t.applicationId.length <= LIMITS.applicationIdChars ? t.applicationId : undefined
+  if ((jobId ? 1 : 0) + (applicationId ? 1 : 0) !== 1) throw new ProtocolError('invalid', 'Give a saved job id or an application id (one of them).')
+  return jobId ? { jobId } : { applicationId }
+}
+
+/**
+ * A local caller's error: a `ProtocolError` as it is; a desktop validator's or service's own
+ * message ("Invalid job id.", "Select at most 100 jobs at a time.") as the app shows it, minus
+ * any path (`safeText`, like `desktopCall`); anything without a message, the generic one.
+ */
+function localError(err: unknown): EnvelopeError {
+  if (err instanceof ProtocolError || !(err instanceof Error)) return errorOf(err)
+  return { code: 'failed', message: safeText(err.message) || errorOf(err).message }
 }
 
 const rateLimited = (message: string): never => {
@@ -508,6 +623,324 @@ export class Gateway {
     await durable(audit.finish({ id: ref, deviceId: device.id, sid: device.sid, name: 'unknown', ok: false, error, ts: new Date(this.now()).toISOString() }))
   }
 
+  /**
+   * One command from a caller on this Mac (#193, the local MCP server): the package guard
+   * (`requireCommand`) on its name and arguments, `LOCAL_COMMANDS` only, the rate limits a
+   * phone gets (keyed by the caller), then the same dispatch (`requireRunId`, `requireItemId`,
+   * `requireEnqueueInput`, `assertPublicUrl`, `MAX_TEXT`) on the open workspace. A write gets
+   * the write-ahead audit entry before it runs and its outcome after, under the caller's id;
+   * a refused or failed command is audited too. Successful reads are not (Claude reads often;
+   * the 200-row view in Settings would hide the phone's commands). Resolves to the projected
+   * body (`run.reply`: `{ run, held }`, so the caller can tell a held answer from a delivered
+   * one); rejects with a `ProtocolError` carrying the message the app shows.
+   */
+  async local(caller: LocalCaller, name: string, args?: unknown): Promise<unknown> {
+    const id = `local-${randomUUID()}`
+    const at = new Date(this.now()).toISOString()
+    const shown = name.slice(0, 64)
+    let audit: AuditLog | null = null
+    let started = false
+    let executed = false
+    let releaseFetch: (() => void) | null = null
+    let releaseCommit: (() => void) | null = null
+    try {
+      const workspace = await this.localWorkspace()
+      audit = await durable(this.auditFor(workspace.path))
+      if (!(LOCAL_COMMANDS as readonly string[]).includes(name)) throw new ProtocolError('denied', NOT_LOCAL)
+      const command = requireCommand(name, args)
+      if (REVIEW_COMMANDS.includes(command.name) && !this.services.review) throw new ProtocolError('unsupported', UNSUPPORTED)
+      this.checkRate(caller.id, command)
+      const who: Caller = { id: caller.id, sid: 'local' }
+      if (isReadCommand(command.name)) return await this.execute(who, command, workspace, true)
+      // The desktop's posting loader fetches one page at a time: a burst would stall Add by URL in the app.
+      if (command.name === 'jobs.addUrl') releaseFetch = this.admitFetch(caller.id)
+      // The commit boundary: refused once the server is turning off; past it, shutdown waits for the outcome.
+      releaseCommit = this.enterCommit()
+      await durable(audit.start({ id, deviceId: caller.id, sid: 'local', name: command.name, ts: at }))
+      started = true
+      await this.requireSameWorkspace(workspace)
+      const body = await this.execute(who, command, workspace, true)
+      executed = true
+      await durable(audit.finish({ id, deviceId: caller.id, sid: 'local', name: command.name, ok: true, result: body }))
+      return body
+    } catch (err) {
+      if (err instanceof DurabilityError) {
+        console.error(`[remote] ${shown} from ${caller.name}: audit write failed:`, err.cause)
+        // Only the outcome entry failed: the command did run, and a retry would run it twice.
+        throw new ProtocolError('failed', executed ? OUTCOME_NOT_RECORDED : NOT_RUN_NO_AUDIT)
+      }
+      const error = localError(err)
+      if (!(err instanceof ProtocolError)) console.error(`[remote] ${shown} from ${caller.name} failed:`, err)
+      if (audit) {
+        await audit.finish({ id, deviceId: caller.id, sid: 'local', name: shown, ok: false, error, ...(started ? {} : { ts: at }) }).catch((e: unknown) => console.error('[remote] audit write failed:', e))
+      }
+      throw new ProtocolError(error.code, error.message)
+    } finally {
+      releaseFetch?.()
+      releaseCommit?.()
+    }
+  }
+
+  /** Posting fetches a local caller has running (at most `LOCAL_FETCH.concurrent`) and started this minute. */
+  private fetching = new Map<string, number>()
+  private fetchStamps = new Map<string, number[]>()
+
+  /** Admits one `jobs.addUrl` fetch for a local caller, or refuses it; returns the release. */
+  private admitFetch(callerId: string): () => void {
+    const now = this.now()
+    const running = this.fetching.get(callerId) ?? 0
+    if (running >= LOCAL_FETCH.concurrent) rateLimited('Huntgry is still fetching the last posting. Wait for it, then add the next one.')
+    const stamps = (this.fetchStamps.get(callerId) ?? []).filter((t) => now - t < 60_000)
+    if (stamps.length >= LOCAL_FETCH.perMinute) rateLimited(`At most ${LOCAL_FETCH.perMinute} postings a minute.`)
+    stamps.push(now)
+    this.fetchStamps.set(callerId, stamps)
+    this.fetching.set(callerId, running + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.fetching.set(callerId, Math.max(0, (this.fetching.get(callerId) ?? 1) - 1))
+    }
+  }
+
+  /**
+   * A local caller's read that is not a phone command (job lookups, #193), under the same
+   * policy as `local`: rate-limited like `jobs.list`, a refusal or failure audited, a
+   * successful read not.
+   */
+  private async localRead<T>(caller: LocalCaller, name: string, read: (workspace: WorkspaceIdentity) => Promise<T>, rate: (callerId: string) => void = (c) => this.checkRate(c, { name: 'jobs.list', args: {} })): Promise<T> {
+    let audit: AuditLog | null = null
+    const at = new Date(this.now()).toISOString()
+    try {
+      const workspace = await this.localWorkspace()
+      audit = await durable(this.auditFor(workspace.path))
+      rate(caller.id)
+      return await read(workspace)
+    } catch (err) {
+      if (err instanceof DurabilityError) throw new ProtocolError('failed', 'Huntgry could not read its audit log. Check the app and try again.')
+      const error = localError(err)
+      if (!(err instanceof ProtocolError)) console.error(`[remote] ${name} from ${caller.name} failed:`, err)
+      if (audit) await audit.finish({ id: `local-${randomUUID()}`, deviceId: caller.id, sid: 'local', name, ok: false, error, ts: at }).catch((e: unknown) => console.error('[remote] audit write failed:', e))
+      throw new ProtocolError(error.code, error.message)
+    }
+  }
+
+  /** The saved jobs of the open workspace, as the Jobs page lists them (#193): a local read. */
+  localJobs(caller: LocalCaller): Promise<Job[]> {
+    return this.localRead(caller, 'jobs.list', (workspace) => this.services.jobs.list(workspace.path))
+  }
+
+  /**
+   * One saved job and its place on the Board (#193): one workspace, one snapshot, one read
+   * charged, so the job and its Board line always come from the same workspace. An unknown id is
+   * an audited refusal.
+   */
+  localJobDetail(caller: LocalCaller, jobId: unknown): Promise<{ job: Job; board: BoardInfo | null }> {
+    return this.localRead(caller, 'jobs.get', async (workspace) => {
+      const id = requireSavedJobId(jobId)
+      const snapshot = await this.boardService().snapshot(workspace.path)
+      const job = snapshot.jobs.find((j) => j.id === id || j.aliases?.includes(id))
+      if (!job) throw new ProtocolError('invalid', NO_SUCH_JOB)
+      const card = cardFor(boardOf(snapshot, true, new Date(this.now())), { jobId: job.id })
+      return { job, board: card ? boardInfo(card, snapshot.signals, new Date(this.now())) : null }
+    })
+  }
+
+  private boardService(): NonNullable<GatewayServices['board']> {
+    if (!this.services.board) throw new ProtocolError('unsupported', NO_BOARD)
+    return this.services.board
+  }
+
+  /** The card of a target on the Board (archived cards of any age included), or the app's refusal. */
+  private async boardCard(workspace: WorkspaceIdentity, target: unknown) {
+    const t = requireTarget(target)
+    const snapshot = await this.boardService().snapshot(workspace.path)
+    const card = cardFor(boardOf(snapshot, true, new Date(this.now())), t)
+    if (!card) throw new ProtocolError('invalid', t.jobId ? NO_SUCH_JOB : NO_SUCH_APPLICATION)
+    return { snapshot, card }
+  }
+
+  /** What the Board page loads (#193): a local read, rate-limited and audited on refusal like the others. */
+  localBoard(caller: LocalCaller): Promise<BoardSnapshot> {
+    return this.localRead(caller, 'board.get', (workspace) => this.boardService().snapshot(workspace.path))
+  }
+
+  /**
+   * Moves a saved job or an application on the Board (#193): the Board's own `moveFor` on the
+   * card the Board shows, then the Board's own write (`updateTracking` / `updateJob`), with the
+   * write-ahead and outcome audit entries under the caller and at most 20 moves a minute. A move
+   * to where the card already is writes nothing (idempotent).
+   *
+   * Moves of one card run one at a time. After the write-ahead entry the card is read again and
+   * the move planned again: if the card changed meanwhile (another move, Review, Automation), the
+   * move is refused and nothing is written. The outcome is recorded from the committed write;
+   * reading the Board back for the answer is optional and cannot turn a done move into a failure.
+   */
+  localMove(caller: LocalCaller, target: unknown, status: unknown): Promise<MoveResult> {
+    let key: string
+    try {
+      const t = requireTarget(target)
+      key = `${caller.id}\u0000${t.jobId ? `job:${t.jobId}` : `app:${t.applicationId}`}`
+    } catch {
+      key = `${caller.id}\u0000invalid`
+    }
+    const previous = this.moveChains.get(key) ?? Promise.resolve()
+    const next = previous.then(
+      () => this.moveNow(caller, target, status),
+      () => this.moveNow(caller, target, status)
+    )
+    const tail = next.catch(() => undefined)
+    this.moveChains.set(key, tail)
+    void tail.then(() => {
+      if (this.moveChains.get(key) === tail) this.moveChains.delete(key)
+    })
+    return next
+  }
+
+  private moveChains = new Map<string, Promise<unknown>>()
+
+  private async moveNow(caller: LocalCaller, target: unknown, status: unknown): Promise<MoveResult> {
+    const id = `local-${randomUUID()}`
+    const at = new Date(this.now()).toISOString()
+    let audit: AuditLog | null = null
+    let started = false
+    let executed = false
+    let releaseCommit: (() => void) | null = null
+    try {
+      const workspace = await this.localWorkspace()
+      audit = await durable(this.auditFor(workspace.path))
+      let to: BoardStatus
+      try {
+        to = requireBoardStatus(status)
+      } catch (err) {
+        throw new ProtocolError('invalid', (err as Error).message)
+      }
+      const { snapshot, card } = await this.boardCard(workspace, target)
+      const before = boardInfo(card, snapshot.signals, new Date(this.now()))
+      const plan = planMove(card, to)
+      if (plan.kind === 'refused') throw new ProtocolError('invalid', plan.message)
+      if (plan.kind === 'already') return { before, after: before, changed: false, refreshed: true }
+      this.checkMoveRate(caller.id)
+      const detail = { ...(before.jobId ? { jobId: before.jobId } : {}), ...(before.applicationId ? { applicationId: before.applicationId } : {}), from: before.column, to: plan.to }
+      releaseCommit = this.enterCommit()
+      await durable(audit.start({ id, deviceId: caller.id, sid: 'local', name: 'board.move', ts: at, detail }))
+      started = true
+      await this.requireSameWorkspace(workspace)
+      // Planned again on the card as it is now: the fsync above gave the Board time to change.
+      const now = await this.boardCard(workspace, target)
+      const again = planMove(now.card, to)
+      if (again.kind !== 'move' || again.move.kind !== plan.move.kind || again.move.id !== plan.move.id || JSON.stringify(again.move.patch) !== JSON.stringify(plan.move.patch)) {
+        throw new ProtocolError('stale', again.kind === 'refused' ? `${CARD_CHANGED}. ${again.message}` : `${CARD_CHANGED}. It is now in ${BOARD_COLUMN_LABEL[now.card.column]}.`)
+      }
+      const board = this.boardService()
+      const move = again.move
+      if (move.kind === 'application') await desktopCall(() => board.setApplicationStatus(workspace.path, move.id, move.patch.status))
+      else await desktopCall(() => board.setJobDismissed(workspace.path, move.id, move.patch.dismissed))
+      executed = true
+      // The outcome is what was committed; the read-back below only decorates the answer.
+      await durable(audit.finish({ id, deviceId: caller.id, sid: 'local', name: 'board.move', ok: true, result: { from: before.column, to: again.to } }))
+      try {
+        const fresh = await this.boardCard(workspace, before.jobId ? { jobId: before.jobId } : { applicationId: before.applicationId })
+        return { before, after: boardInfo(fresh.card, fresh.snapshot.signals, new Date(this.now())), changed: true, refreshed: true }
+      } catch (err) {
+        console.warn('[remote] board.move: the Board could not be read back after the move:', err instanceof Error ? err.message : err)
+        return { before, after: { ...before, boardStatus: to, column: again.to, columnLabel: BOARD_COLUMN_LABEL[again.to] }, changed: true, refreshed: false }
+      }
+    } catch (err) {
+      if (err instanceof DurabilityError) throw new ProtocolError('failed', executed ? OUTCOME_NOT_RECORDED : NOT_RUN_NO_AUDIT)
+      const error = localError(err)
+      if (!(err instanceof ProtocolError)) console.error(`[remote] board.move from ${caller.name} failed:`, err)
+      if (audit) await audit.finish({ id, deviceId: caller.id, sid: 'local', name: 'board.move', ok: false, error, ...(started ? {} : { ts: at }) }).catch((e: unknown) => console.error('[remote] audit write failed:', e))
+      throw new ProtocolError(error.code, error.message)
+    } finally {
+      releaseCommit?.()
+    }
+  }
+
+  /** Writes past their write-ahead entry and not yet recorded: shutdown waits for these. */
+  private committed = new Set<Promise<void>>()
+  private localStopped = false
+
+  /** Enters the commit boundary of a local write, or refuses it while the server is turning off. */
+  private enterCommit(): () => void {
+    if (this.localStopped) throw new ProtocolError('failed', SHUTTING_DOWN)
+    let release!: () => void
+    const done = new Promise<void>((r) => (release = r))
+    this.committed.add(done)
+    return () => {
+      this.committed.delete(done)
+      release()
+    }
+  }
+
+  /**
+   * Stops local writes (#193: quit, or the MCP switch turned off): a write that has not reached
+   * its write-ahead entry is refused from now on; one past it is waited for until its outcome
+   * is recorded. Phones are not affected.
+   */
+  async stopLocal(): Promise<void> {
+    this.localStopped = true
+    await Promise.allSettled([...this.committed])
+  }
+
+  /** Lets local writes in again (the MCP server turned back on). */
+  resumeLocal(): void {
+    this.localStopped = false
+  }
+
+  private moveStamps = new Map<string, number[]>()
+
+  private checkMoveRate(callerId: string): void {
+    const now = this.now()
+    const stamps = (this.moveStamps.get(callerId) ?? []).filter((t) => now - t < 60_000)
+    if (stamps.length >= LOCAL_MOVES_PER_MINUTE) rateLimited(`At most ${LOCAL_MOVES_PER_MINUTE} Board moves a minute.`)
+    stamps.push(now)
+    this.moveStamps.set(callerId, stamps)
+  }
+
+  /** The last window action per caller, for the cooldown and for answering a repeat without repeating it. */
+  private lastOpen = new Map<string, { at: number; key: string; result: OpenResult }>()
+
+  /**
+   * Brings the Huntgry window forward with one job open (#193): its Board card when it has an
+   * application, else its drawer on Jobs → Saved. Not charged to the read budget: window actions
+   * have their own (one every 2 s; the same job again within 10 s is answered with the first
+   * answer, not sent again). The window says what it did (`OpenOutcome`): opened, waiting for the
+   * owner to confirm leaving unsaved work, busy with such a prompt (nothing replaced), or no answer.
+   */
+  localOpen(caller: LocalCaller, target: unknown): Promise<OpenResult> {
+    return this.localRead(
+      caller,
+      'board.open',
+      async (workspace) => {
+        const { snapshot, card } = await this.boardCard(workspace, target)
+        const app = appOf(card)
+        const open: OpenTarget = app ? { page: 'board', applicationId: app.id } : { page: 'jobs', jobId: card.job!.id }
+        const key = JSON.stringify(open)
+        const now = this.now()
+        const last = this.lastOpen.get(caller.id)
+        if (last && last.key === key && now - last.at < OPEN_COALESCE_MS && last.result.outcome !== 'unconfirmed') return { ...last.result, repeated: true }
+        if (last && now - last.at < OPEN_COOLDOWN_MS) rateLimited('One window change every 2 s. Wait a moment, then open the job again.')
+        this.lastOpen.set(caller.id, { at: now, key, result: { ...open, outcome: 'unconfirmed', info: boardInfo(card, snapshot.signals, new Date(now)) } })
+        const outcome = await desktopCall(() => this.boardService().open(open))
+        const result: OpenResult = { ...open, outcome, info: boardInfo(card, snapshot.signals, new Date(now)) }
+        this.lastOpen.set(caller.id, { at: now, key, result })
+        return result
+      },
+      () => undefined
+    )
+  }
+
+  /** The open workspace for a local caller, or the reason there is none in words it can act on. */
+  private async localWorkspace(): Promise<WorkspaceIdentity> {
+    try {
+      return await this.services.workspace()
+    } catch (err) {
+      if (err instanceof ProtocolError) throw err
+      throw new ProtocolError('failed', NO_WORKSPACE)
+    }
+  }
+
   /** A redelivered id: finished → the stored result, started → interrupted. */
   private answerKnown(known: Known, envelope: Envelope, ack: string): GatewayReply {
     const re = envelope.id!
@@ -550,9 +983,9 @@ export class Gateway {
   }
 
   /** Dispatches an allow-listed, validated command onto the services (the `case` per command the ADR describes). */
-  private async execute(device: DeviceRecord, command: RemoteCommand, workspace: WorkspaceIdentity): Promise<unknown> {
+  private async execute(device: Caller, command: RemoteCommand, workspace: WorkspaceIdentity, local = false): Promise<unknown> {
     try {
-      return await this.dispatch(device, command, workspace)
+      return await this.dispatch(device, command, workspace, local)
     } catch (err) {
       if (err instanceof WorkspaceChangedError) throw new ProtocolError('invalid', err.message)
       throw err
@@ -560,7 +993,7 @@ export class Gateway {
   }
 
   /** Every service call gets `workspace.path` (checked against `Envelope.ws`), never the open workspace. */
-  private async dispatch(device: DeviceRecord, command: RemoteCommand, workspace: WorkspaceIdentity): Promise<unknown> {
+  private async dispatch(device: Caller, command: RemoteCommand, workspace: WorkspaceIdentity, local = false): Promise<unknown> {
     const s = this.services
     const ws = workspace.path
     switch (command.name) {
@@ -618,13 +1051,15 @@ export class Gateway {
         // The same rules as RUNNER_CHANNELS.reply: non-empty, at most MAX_TEXT, the queue first,
         // and an unattended run continues only through the queue (process cap, pipeline policy, verify gate).
         if (!text.trim() || text.length > MAX_TEXT) throw new ProtocolError('invalid', 'Type a reply first.')
+        // A local caller (#193) also learns whether the answer was delivered or is held; the phone gets the run only.
+        const answer = (run: RunSummary, held: boolean) => (local ? { run: projectRun(run), held } : projectRun(run))
         const viaQueue = await s.queue.reply(ws, runId, text)
         // Held by the queue until a slot is free (like a desktop reply): the run is unchanged for now.
-        if (viaQueue === 'held') return projectRun((await s.runs.get(ws, runId)).run)
-        if (viaQueue) return projectRun(viaQueue)
+        if (viaQueue === 'held') return answer((await s.runs.get(ws, runId)).run, true)
+        if (viaQueue) return answer(viaQueue, false)
         const { run } = await s.runs.get(ws, runId)
         if (run.unattended || run.params.unattended) throw new ProtocolError('failed', UNATTENDED_REPLY)
-        return projectRun(await s.runs.reply(ws, runId, text))
+        return answer(await s.runs.reply(ws, runId, text), false)
       }
       case 'run.stop':
         return projectRun(await s.runs.stop(ws, requireRunId(command.args.runId)))
@@ -722,16 +1157,16 @@ export class Gateway {
   /** Revisions served per device and pairing: kept for the gateway's life, so a reconnect does not forget them. */
   private served = new Map<string, Map<string, Served>>()
 
-  private servedKey(device: DeviceRecord): string {
+  private servedKey(device: Caller): string {
     return `${device.id}\u0000${device.sid}`
   }
 
-  private serve(device: DeviceRecord, detail: ReviewDetail): void {
+  private serve(device: Caller, detail: ReviewDetail): void {
     this.serveIds(device, detail.applicationId, detail.runId, detail.revision, detail.proposedReframings.map((p) => p.id))
   }
 
   /** Records what this device was shown under `revision`; ids listed in full by `review.get` or `review.reframings` add up. */
-  private serveIds(device: DeviceRecord, applicationId: string, runId: string, revision: string, ids: string[]): void {
+  private serveIds(device: Caller, applicationId: string, runId: string, revision: string, ids: string[]): void {
     const key = this.servedKey(device)
     const map = this.served.get(key) ?? new Map<string, Served>()
     const before = map.get(revision)
@@ -743,14 +1178,14 @@ export class Gateway {
   }
 
   /** The detail this device was shown under `revision` (for this result), else `denied`. */
-  private servedFor(device: DeviceRecord, revision: string, same: (served: Served) => boolean): Served {
+  private servedFor(device: Caller, revision: string, same: (served: Served) => boolean): Served {
     const served = this.served.get(this.servedKey(device))?.get(revision)
     if (!served || !same(served)) throw new ProtocolError('denied', NOT_SERVED)
     return served
   }
 
   /** A decision's outcome: `stale` / `invalid` as the service said, else the new detail (served, so the phone can decide again). */
-  private decided(device: DeviceRecord, outcome: ReviewOutcome): ReviewDetail {
+  private decided(device: Caller, outcome: ReviewOutcome): ReviewDetail {
     if (!outcome.ok) throw new ProtocolError(outcome.error, outcome.message)
     const detail = projectReviewDetail(outcome.detail)
     this.serve(device, detail)

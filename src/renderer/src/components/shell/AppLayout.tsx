@@ -7,11 +7,13 @@ import {
   NavigationContext,
   WIDE,
   locationOf,
+  openJobDecision,
   redirect,
   type Location,
   type NavPage,
   type Navigation
 } from '../../navigation'
+import { api } from '../../api'
 import { useThemePreference } from '../../theme'
 import { CommandPalette, MOD_LABEL } from '../palette/CommandPalette'
 import { ConfirmModal } from '../profile/ConfirmModal'
@@ -73,6 +75,21 @@ export function AppLayout({ workspacePath, initialLocation, profile = null, onSw
       setLeaveGuard
     }),
     [location, guarded, setLeaveGuard]
+  )
+
+  // Claude's huntgry_open_job (#193): one saved job's drawer or one application's Board card, nothing else.
+  // A prompt already on screen is never replaced; the window tells Claude what it did.
+  const prompting = useRef(false)
+  prompting.current = pending !== null
+  useEffect(
+    () =>
+      api.on('mcp:open-job', (request) => {
+        const decision = openJobDecision(request, { prompting: prompting.current, guarded: guard.current !== null })
+        if (!decision) return
+        if (decision.outcome !== 'busy') guarded(() => setLocation(decision.location))
+        api.mcp.ackOpen(request.requestId, decision.outcome)
+      }),
+    [guarded]
   )
 
   // ⌘K / Ctrl+K opens (or closes) the palette on every page; ⌘⇧L switches the theme. Keys typed inside

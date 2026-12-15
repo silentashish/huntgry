@@ -37,3 +37,4 @@ was checked.
 | ADR | Title | Status | Date |
 | --- | --- | --- | --- |
 | [0001](0001-mobile-remote-control-relay.md) | Mobile remote control through an end-to-end encrypted relay | Accepted | 2026-09-30 |
+| [0002](0002-local-mcp-server.md) | A local MCP server for Claude, as a second caller of the remote gateway | Accepted | 2026-12-14 |

@@ -49,8 +49,10 @@ export interface FakeAgentInvocation {
   pid: number
   /** Epoch ms. */
   at: number
-  mode?: 'version' | 'auth' | 'run' | 'oneshot'
-  /** `run` and `oneshot`. */
+  mode?: 'version' | 'auth' | 'mcp' | 'run' | 'oneshot'
+  /** `mcp add-json … -` only: what it read from stdin (the server's JSON, token included). */
+  input?: string
+  /** `run`, `oneshot` and `mcp`. */
   args?: string[]
   /** `oneshot` only: the prompt it was given (stdin, or agy's `--print=` value). */
   prompt?: string
@@ -156,6 +158,16 @@ export class FakeAgents {
       .split('\n')
       .filter((l) => l.trim())
       .map((l) => JSON.parse(l) as FakeAgentInvocation)
+  }
+
+  /** What the fake `claude mcp` holds now (#193): server name → URL. */
+  async mcpRegistry(): Promise<Record<string, string>> {
+    try {
+      const raw = JSON.parse(await readFile(join(this.home, 'mcp-registry.json'), 'utf8')) as Record<string, { url: string }>
+      return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, v.url]))
+    } catch {
+      return {}
+    }
   }
 
   /** The processes that ran a conversation (not `--version` or `auth status`), oldest first. */

@@ -5,6 +5,7 @@ import {
   IconBriefcase,
   IconCurrencyDollar,
   IconDeviceMobile,
+  IconPlugConnected,
   IconInfoCircle,
   IconListCheck,
   IconLock,
@@ -27,6 +28,7 @@ export type SettingsSectionId =
   | 'skill-dependencies'
   | 'jobright'
   | 'remote-control'
+  | 'claude-mcp'
   | 'appearance'
   | 'about'
 
@@ -43,6 +45,7 @@ export const SETTINGS_SECTIONS: readonly {
   { id: 'skill-dependencies', label: 'Skill dependencies', icon: IconListCheck },
   { id: 'jobright', label: 'Jobright', icon: IconBriefcase },
   { id: 'remote-control', label: 'Remote control', icon: IconDeviceMobile },
+  { id: 'claude-mcp', label: 'Claude (MCP)', icon: IconPlugConnected },
   { id: 'appearance', label: 'Appearance', icon: IconSun },
   { id: 'about', label: 'About', icon: IconInfoCircle }
 ]

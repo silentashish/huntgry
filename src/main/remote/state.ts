@@ -2,6 +2,7 @@ import type { RemoteAuditEntry, RemotePairingInfo, RemoteState } from '@shared/r
 import type { AuditEntry } from './audit'
 import type { CredentialsRead } from './credentials'
 import type { DeviceRecord } from './devices'
+import { MCP_CALLER } from './gateway'
 import type { SessionState } from './session'
 import type { RemoteSettings } from './settings'
 
@@ -54,7 +55,8 @@ export const AUDIT_VIEW_SIZE = 200
  * outcome), the last `limit`, newest first. Device ids become names; results are left out.
  */
 export function projectAudit(entries: readonly AuditEntry[], devices: readonly Pick<DeviceRecord, 'id' | 'name'>[], limit = AUDIT_VIEW_SIZE): RemoteAuditEntry[] {
-  const names = new Map(devices.map((d) => [d.id, d.name]))
+  // Local callers (#193) are named too; a phone id (a UUID) never collides with them.
+  const names = new Map([[MCP_CALLER.id, MCP_CALLER.name], ...devices.map((d): [string, string] => [d.id, d.name])])
   const rows = new Map<string, RemoteAuditEntry>()
   for (const e of entries) {
     if (typeof e?.id !== 'string' || typeof e.deviceId !== 'string') continue

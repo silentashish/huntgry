@@ -82,6 +82,7 @@ Screenshots come from the real app with the fictional e2e demo data; regenerate 
 - [Workspace](#workspace)
   - [Master profile](#master-profile)
 - [Remote control (phone)](#remote-control-phone)
+- [Use Huntgry from Claude](#use-huntgry-from-claude)
 - [Support](#support)
 
 ## Initial Idea
@@ -565,6 +566,38 @@ TestFlight need the Apple Developer Program ($99/year); without it a local build
 Apple ID works without push and expires after 7 days. TestFlight internal builds expire after
 **90 days**. Google Play internal testing needs a Play Console account ($25 once); a preview
 APK needs none.
+
+## Use Huntgry from Claude
+
+Claude Code can call Huntgry while the app is open. Ask "what's on my Huntgry board?", "add this
+posting", "tailor my resume for the Acme job" or "what's waiting for review?" in any Claude Code
+session. Huntgry serves an MCP server on `127.0.0.1` only, protected by a token, and it is off
+until you turn it on.
+
+1. Settings → **Claude (MCP)** → turn on **Enable the MCP server**.
+2. Click **Add to Claude Code**. It registers `huntgry` (user scope, `http://127.0.0.1:39193/mcp`)
+   with `claude mcp add-json … -`, handing Claude Code the token on stdin so it never shows in the
+   process list. That needs a Claude Code recent enough to read `mcp add-json` from stdin; on an
+   older one the button says so (update with `claude update`). It replaces only a registration
+   Huntgry made itself and leaves any other `huntgry` entry alone. Without Claude Code here, or
+   with an older one, use **Copy command**: it copies
+   `claude mcp add --transport http --scope user huntgry http://127.0.0.1:39193/mcp --header
+   "Authorization: Bearer …"`, to run in a terminal **on this Mac** (the URL is `127.0.0.1`, so it
+   only reaches Huntgry on the same machine; start the line with a space to keep it out of shell
+   history).
+3. Start a new Claude Code session; `/mcp` (or `claude mcp list`) shows `huntgry` connected.
+
+Claude can read your jobs (with each one's Board status, applied date and match score), the
+Board, runs, the queue and results waiting for review, add a job by URL, queue tailoring, pause or
+resume the queue, answer a run that asked a question, move a job on the Board ("mark the Acme job
+as applied", the same move as dragging its card) and show a job in the Huntgry window. Lists come
+numbered, and Claude confirms which one you mean before it changes anything. Approving,
+re-running or discarding a result and starting the unattended pipeline stay in the app and on
+your phone, and Huntgry never submits an application. Every change Claude makes is in Settings →
+Remote control → Audit log as **Claude (MCP)**. **Regenerate token**, and turning the server
+off, revoke every registered copy; click **Add to Claude Code** again afterwards. Design:
+[docs/changes/193-mcp-server.md](docs/changes/193-mcp-server.md),
+[ADR-0002](docs/adr/0002-local-mcp-server.md).
 
 ## Support
 

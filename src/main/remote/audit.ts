@@ -30,7 +30,8 @@ export interface AuditStart {
   ts: string
   id: string
   deviceId: string
-  seq: number
+  /** Absent for a local caller (#193, Claude through MCP): it has no envelope counter. */
+  seq?: number
   name: string
   /** `envelopeDigest` of the command, so a redelivery can be told from a reused id. */
   digest?: string
@@ -148,6 +149,9 @@ export class AuditLog {
       if (typeof entry.digest === 'string') known.digest = entry.digest
       return known
     }
+    // A local caller's entries (#193: no seq) are never redelivered: they stay out of the bounded
+    // index, so a burst of them cannot evict a phone's result it may still ask for again.
+    if (typeof entry.seq !== 'number') return
     if ('started' in entry && entry.started) {
       this.index.delete(k)
       this.index.set(k, identity({ state: 'started' }))
