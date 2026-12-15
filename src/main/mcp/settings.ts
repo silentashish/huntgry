@@ -1,4 +1,4 @@
-import { loadSettings, saveSettings, type AppSettings } from '../workspace/settings'
+import { loadSettings, updateSettings, type AppSettings } from '../workspace/settings'
 
 /**
  * The MCP part of `userData/settings.json` (#193): off unless `enabled` is `true`, on
@@ -25,8 +25,7 @@ export async function readMcpSettings(file: string): Promise<McpSettings> {
 }
 
 export async function setMcpEnabled(file: string, enabled: boolean): Promise<McpSettings> {
-  const current = (await loadSettings(file)).mcp ?? {}
-  const next = { ...current, enabled: enabled === true }
-  await saveSettings(file, { mcp: next })
-  return mcpSettingsOf({ mcp: next })
+  // One read–merge–write: another Settings change at the same moment is kept.
+  const next = await updateSettings(file, (current) => ({ ...current, mcp: { ...(current.mcp ?? {}), enabled: enabled === true } }))
+  return mcpSettingsOf(next)
 }
