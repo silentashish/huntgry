@@ -24,10 +24,26 @@ export function isControl(el: Element): el is FormControl {
 /** Bot traps: fields people never see, which only scripts fill (Workday's `beecatcher`). */
 const HONEYPOT = /honey ?pot|beecatcher|bot[-_ ]?(trap|catcher)/i
 
-/** Controls worth reporting: not hidden plumbing, not disabled, not a password, not a honeypot. */
+/** Sign-in secrets by their `autocomplete` token: never filled, never reported, like a password (#195). */
+const AUTH_AUTOCOMPLETE = new Set(['one-time-code', 'current-password', 'new-password'])
+/** Sign-in secrets by their name or id: one-time, verification and security codes, passcodes, 2FA / MFA. */
+const AUTH_NAME = /(^|[-_\s.[\]])(otp|totp|mfa|2fa|passcode|one[-_]?time[-_]?(code|password|pin)?|verification[-_]?code|verify[-_]?code|security[-_]?code|auth[-_]?code|sms[-_]?code)($|[-_\s.[\]])/i
+
+/**
+ * A control that takes a sign-in secret (a one-time code, a verification code, a password a site renders as text):
+ * by its `autocomplete` token, or by its name or id. Huntgry never types into one; only the person does.
+ */
+export function isAuthControl(el: FormControl): boolean {
+  const tokens = (el.getAttribute('autocomplete') ?? '').toLowerCase().trim().split(/\s+/)
+  if (tokens.some((t) => AUTH_AUTOCOMPLETE.has(t))) return true
+  return [el.getAttribute('name'), el.id].some((n) => !!n && AUTH_NAME.test(n))
+}
+
+/** Controls worth reporting: not hidden plumbing, not disabled, not a password or other sign-in secret, not a honeypot. */
 export function isRelevant(el: FormControl): boolean {
   if (el.disabled) return false
   if (tag(el) === 'input' && IGNORED_TYPES.has((el as HTMLInputElement).type)) return false
+  if (isAuthControl(el)) return false
   const names = [el.getAttribute('name'), el.id, el.getAttribute('data-automation-id'), el.getAttribute('class')]
   if (names.some((n) => n && HONEYPOT.test(n))) return false
   // react-select keeps an invisible `required` mirror input next to its combobox.
