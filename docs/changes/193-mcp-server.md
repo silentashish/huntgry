@@ -33,8 +33,9 @@ with business logic of its own.
 | Tool | Command | Kind |
 | --- | --- | --- |
 | `huntgry_status` | `status.get` | read |
-| `huntgry_list_jobs` (status: active · not-tailored · tailored · dismissed · all; query; limit ≤ 100) | `localJobs` + filter | read |
-| `huntgry_get_job` (description cut at 8,000 characters, marked as data) | `localJobs` + find | read |
+| `huntgry_list_jobs` (status: active · not-tailored · tailored · dismissed · all; boardStatus; query; limit ≤ 100), numbered, each with its Board status, applied date and match score | `localBoard` + filter | read |
+| `huntgry_get_job` (description cut at 8,000 characters, marked as data; its Board line) | `localJob` + `localBoard` | read |
+| `huntgry_list_applications`: the Board, column by column, numbered | `localBoard` + `buildBoard` | read |
 | `huntgry_list_runs` (cursor) | `runs.list` | read |
 | `huntgry_get_run` (sinceSeq; transcript page of 20, items cut) | `run.get` | read |
 | `huntgry_queue` | `queue.get` | read |
@@ -44,6 +45,22 @@ with business logic of its own.
 | `huntgry_tailor_job` (jobIds, coverLetter, dateStyle, notes, agent) | `queue.enqueue` | write |
 | `huntgry_queue_pause` / `huntgry_queue_resume` | `queue.setPaused` | write |
 | `huntgry_reply_to_run` | `run.reply` | write |
+| `huntgry_set_job_status` (jobId or applicationId; status: not-started · generated · applied · interviewing · offer · rejected · archived) | `localMove`: the Board's `moveFor`, then `updateApplicationTracking` / `updateSavedJob` | write (idempotent) |
+| `huntgry_open_job` (jobId or applicationId) | `localOpen`: focus the window, `mcp:open-job` | window only |
+
+Lists (jobs, the Board, runs, the queue, reviews) are numbered, and every tool that acts on a
+picked item (`huntgry_set_job_status`, `huntgry_open_job`, `huntgry_tailor_job`,
+`huntgry_reply_to_run`) tells Claude to show the numbered list and confirm the pick before calling.
+
+### Board status and selection (owner's added scope)
+
+| Area | Files | Why |
+| --- | --- | --- |
+| Board view | `src/main/remote/board-view.ts` | The Board as Claude sees it, built with the Board's own `buildBoard` from what the Board page loads (saved jobs, applications, the queue, Automation's prepared forms, the profile's signals). Per job: `boardStatus` (the application's status, or `not-started`), the column and its label, the applied date, the match score (`jobMatch`, #149, the number the Jobs page shows; `≈` for a title-only estimate) and resume coverage after tailoring (#151). `planMove` maps a status to its column and asks the Board's own `moveFor`: a move the Board would not make is refused with the columns it can go to. |
+| Gateway | `src/main/remote/gateway.ts` | `localBoard` and `localOpen` are local reads (rate-limited, refusals audited). `localMove` writes the `board.move` write-ahead and outcome entries (with `from` / `to` and the ids) as Claude (MCP), allows 20 moves a minute, and writes nothing when the card is already in that column. |
+| The Board's writes, shared | `src/main/applications/track.ts`, `src/main/jobs/update.ts` | The bodies of `applications:update-tracking` and `jobs:update` moved unchanged into Electron-free functions that the IPC handlers and the MCP path both call: the same checks, the same `huntgry.json` (status, `appliedAt` the first time it becomes applied, `statusChangedAt`, `archivedAt`) or job file. |
+| Board service | `src/main/mcp/board-service.ts` | Loads the snapshot, runs those two writes, then emits `applications:changed` so an open Board reloads. `open` restores and focuses the window and sends `mcp:open-job`. |
+| Open in the window | `src/shared/mcp-types.ts`, `src/shared/events.ts`, `src/renderer/src/navigation.ts`, `AppLayout.tsx` | `mcp:open-job` carries only `{ page: 'jobs', jobId }` or `{ page: 'board', applicationId }`. `openJobLocation` maps those to Jobs → Saved with the drawer open or the Board with the card's drawer open, through the shell's leave guard; anything else is ignored. |
 
 ## How it works
 
@@ -73,6 +90,40 @@ sequenceDiagram
     T-->>CC: text + structuredContent (or isError with the app's message)
 ```
 
+Board moves and opening a job:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CC as Claude Code
+    participant T as tools.ts
+    participant G as Gateway.localMove / localOpen
+    participant V as board-view.ts<br/>(buildBoard, moveFor)
+    participant S as Board's writes<br/>(updateApplicationTracking, updateSavedJob)
+    participant A as remote-audit.jsonl
+    participant W as Huntgry window
+
+    CC->>T: huntgry_set_job_status { jobId, status: applied }
+    T->>G: localMove(Claude (MCP), target, status)
+    G->>V: snapshot → buildBoard → card → planMove
+    alt the Board would refuse, or no such job
+        G->>A: refusal (board.move, ok: false)
+        G-->>CC: isError: "cannot move from … It can move to: …"
+    else already there
+        G-->>CC: "already in Applied; nothing changed" (no write)
+    else a Board move
+        G->>A: write-ahead entry (from, to, ids)
+        G->>S: the Board's own write (huntgry.json / job file)
+        S->>W: applications:changed (the open Board reloads)
+        G->>A: outcome entry
+        G-->>CC: "Moved … from Ready to apply to Applied."
+    end
+    CC->>T: huntgry_open_job { jobId }
+    T->>G: localOpen → the job's card
+    G->>W: restore + focus, mcp:open-job { page: board, applicationId } or { page: jobs, jobId }
+    W->>W: openJobLocation → Board drawer / Jobs → Saved drawer (nothing else)
+```
+
 ## Decisions and alternatives rejected
 
 - **Hosted by the running app, not a separate process.** A stdio shim, or a process that reads the
@@ -89,6 +140,14 @@ sequenceDiagram
   result, or starting an unattended pipeline that spends money for hours, stays a human decision
   in the app or on the phone. The gateway refuses those names for a local caller (`denied`), not
   just the tool list.
+- **Board moves through the Board's own rules.** `huntgry_set_job_status` builds the Board and
+  asks `moveFor`, the function behind drag and drop and Move to, then runs the same function the
+  Board's IPC call runs. Rejected: writing `huntgry.json` directly (would skip `moveFor`'s rules,
+  such as a result waiting for review only being archived or rejected) and a status setter of its
+  own (a second copy of `appliedAt` / `archivedAt` handling).
+- **Opening a job is a one-purpose event, not navigation.** Rejected: letting Claude navigate to
+  any page (it could open the browser or Settings). The event carries a job id or an application
+  id, and the renderer accepts only those two shapes.
 - **Successful reads are not audited, writes and refusals are.** The phone's reads are audited.
   Claude reads often, and the audit view in Settings shows 200 rows, which would bury the phone's
   commands. Reads are still rate-limited (30 a minute). Refused job lookups (unknown id, rate
@@ -140,8 +199,10 @@ sequenceDiagram
   running (quit, crash) and after a failed bind ("Not running" on the card), a program that takes
   the port receives the still-valid token from Claude Code. If the card says the port is in use,
   find what holds it and regenerate the token.
-- **What Claude can do:** only `LOCAL_COMMANDS`, through the same validators as the phone. Huntgry
-  still never submits an application.
+- **What Claude can do:** only `LOCAL_COMMANDS`, through the same validators as the phone, plus
+  Board moves the Board itself allows (through its own write path, audited, 20 a minute) and
+  showing one job in the window. Huntgry still never submits an application, and a Board move
+  never submits anything: "applied" is a status the owner records.
 - **Untrusted text:** job descriptions are text from job boards. `huntgry_get_job` wraps them in
   `<job-description>` and the server's instructions tell Claude to treat them as data.
 
@@ -179,6 +240,19 @@ Huntgry board?".
 ![Before: Settings had no Claude (MCP) section](193-images/before-settings.png)
 ![After: the card, off by default](193-images/after-off.png)
 ![After: on and added to Claude Code](193-images/after-on.png)
+
+- `tools.test.ts` (Board): numbered jobs with Board status, applied date and match score; the
+  `boardStatus` filter; the Board as a numbered list with an application that has no saved job;
+  `huntgry_set_job_status` writing the same `huntgry.json` fields as the Board (real folders, the
+  real `updateTracking`), idempotent, audited, refreshing the Board; refusals for moves the Board
+  refuses (Applied → To do, a saved job → Applied, Ready to submit → Applied), unknown jobs,
+  applications and statuses; dismiss and restore of a saved job; `huntgry_open_job` for both
+  targets. `gateway-local.test.ts`: 20 moves a minute, a no-op not counted, no board service.
+  `navigation.test.ts`: `openJobLocation` accepts only its two shapes.
+- `e2e/tests/mcp-board.spec.ts`: in the built app, Claude's move shows on the open Board without
+  a reload, the fields match a Board move made with the Board's own menu, refusals and audit,
+  and `huntgry_open_job` restores a minimized window and opens the Saved drawer or the Board
+  drawer.
 
 ## Follow-ups
 

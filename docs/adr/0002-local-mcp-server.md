@@ -36,6 +36,12 @@ runs the package guard and the dispatch the phone uses, rate-limits per caller, 
 and refusals as **Claude (MCP)**. Requests need a bearer token (`safeStorage`, regenerable), a
 loopback `Host`, and no browser `Origin`. The server is stateless: one `McpServer` per POST.
 
+The owner's added scope (2026-12-14) adds the Board: Claude reads each job's Board status and
+moves a card through `Gateway.localMove`, which asks the Board's own `moveFor` and runs the
+Board's own write (`applications:update-tracking` / `jobs:update`, now shared functions), audited
+as **Claude (MCP)**. `huntgry_open_job` focuses the window and sends one event that can only open a
+saved job's drawer or an application's Board card; it is not navigation.
+
 This narrows ADR-0001's "nothing listens on the Mac" to the relay path. The MCP listener is a
 separate, opt-in exception on the loopback interface.
 

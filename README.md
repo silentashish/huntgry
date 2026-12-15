@@ -581,8 +581,11 @@ until you turn it on.
    `127.0.0.1`, so it only reaches Huntgry on the same machine.
 3. Start a new Claude Code session; `/mcp` (or `claude mcp list`) shows `huntgry` connected.
 
-Claude can read your jobs, runs, queue and results waiting for review, add a job by URL, queue
-tailoring, pause or resume the queue and answer a run that asked a question. Approving,
+Claude can read your jobs (with each one's Board status, applied date and match score), the
+Board, runs, the queue and results waiting for review, add a job by URL, queue tailoring, pause or
+resume the queue, answer a run that asked a question, move a job on the Board ("mark the Acme job
+as applied", the same move as dragging its card) and show a job in the Huntgry window. Lists come
+numbered, and Claude confirms which one you mean before it changes anything. Approving,
 re-running or discarding a result and starting the unattended pipeline stay in the app and on
 your phone, and Huntgry never submits an application. Every change Claude makes is in Settings →
 Remote control → Audit log as **Claude (MCP)**. **Regenerate token**, and turning the server
