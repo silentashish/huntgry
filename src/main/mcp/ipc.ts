@@ -13,6 +13,7 @@ import { openRequests } from './board-service'
 import { addCommand, addToClaudeCode, maskedAddCommand, type Exec } from './claude'
 import { mcpUrl, startMcpHttpServer, type McpHttpServer } from './http'
 import { readMcpSettings, setMcpEnabled } from './settings'
+import { RegistrationStore } from './registrations'
 import { McpTokenStore } from './token'
 import type { McpBackend } from './tools'
 
@@ -180,7 +181,9 @@ const api: McpApi = {
   },
   addToClaudeCode: async (): Promise<McpAddResult> => {
     const { port, token: current } = requireRunning()
-    const outcome = await addToClaudeCode(exec, await findClaude(), port, current)
+    // Evidence of what Huntgry added, for the Claude account the child runs with (never another's).
+    const registrations = new RegistrationStore(join(app.getPath('userData'), 'mcp', 'registrations.json'), claudeConfigDirFor(process.env) ?? 'default')
+    const outcome = await addToClaudeCode(exec, await findClaude(), port, current, registrations)
     return { ...outcome, state: await currentState() }
   },
   ackOpen: (requestId, outcome) => openRequests.ack(requestId, outcome),

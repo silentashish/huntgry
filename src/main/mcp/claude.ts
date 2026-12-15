@@ -104,10 +104,30 @@ export function isOurs(r: Registration): boolean {
 const COPY = 'Copy the command and run it in a terminal on this Mac instead.'
 
 /**
+ * The registrations Huntgry made itself, per Claude account (the config folder the `claude`
+ * child runs with): only an entry recorded here, with the same URL, is ever replaced or
+ * removed automatically. Anything else by the reserved names is left for the owner.
+ */
+export interface Registrations {
+  owns(name: string, url: string): Promise<boolean>
+  record(name: string, url: string): Promise<void>
+  forget(name: string): Promise<void>
+}
+
+/** `claude mcp add-json --help`: whether this CLI reads the JSON from stdin (`… or - to read it from stdin`). */
+export function readsStdin(help: string): boolean {
+  return /\bstdin\b/i.test(help)
+}
+
+/**
  * Registers Huntgry with Claude Code without ever leaving it worse off:
  *
- * 1. `claude mcp get huntgry`: an entry by that name that Huntgry did not make (another scope,
- *    another URL) is left alone and reported; nothing is changed.
+ * 0. The CLI must read `mcp add-json` from stdin (older Claude Code cannot; then nothing is run
+ *    and the owner is told to update or to copy the command).
+ * 1. `claude mcp get huntgry` (and `huntgry-pending`): an entry by that name is replaced only
+ *    when `registrations` shows Huntgry made it, for this account, with that URL. Any other entry
+ *    (another scope, another URL, or one Huntgry has no record of, even on loopback) is left
+ *    alone and reported; nothing is changed.
  * 2. The new registration is added as `huntgry-pending` first. If that fails, nothing else
  *    was touched and a previous `huntgry` keeps working.
  * 3. Only then is Huntgry's own old `huntgry` removed and the new one added under `huntgry`,
@@ -116,10 +136,22 @@ const COPY = 'Copy the command and run it in a terminal on this Mac instead.'
  *
  * `claude` is the path `findClaude` resolved, or `null` when Claude Code was not found.
  */
-export async function addToClaudeCode(exec: Exec, claude: string | null, port: number, token: string): Promise<AddOutcome> {
+export async function addToClaudeCode(exec: Exec, claude: string | null, port: number, token: string, registrations: Registrations): Promise<AddOutcome> {
   if (!claude) return { ok: false, message: `Claude Code was not found on this Mac. ${COPY}` }
+  let help = ''
+  try {
+    const out = await exec(claude, ['mcp', 'add-json', '--help'])
+    help = `${out.stdout}\n${out.stderr}`
+  } catch (err) {
+    const e = err as { stdout?: unknown; stderr?: unknown }
+    help = `${String(e.stdout ?? '')}\n${String(e.stderr ?? '')}`
+  }
+  if (!readsStdin(help)) {
+    return { ok: false, message: `This Claude Code cannot read an MCP registration from stdin, which Add to Claude Code needs to keep the token out of the process list. Update Claude Code (claude update), or ${COPY.charAt(0).toLowerCase()}${COPY.slice(1)}` }
+  }
+  const url = mcpUrl(port)
   /** What Claude Code holds under `name`: nothing, Huntgry's own entry, or a refusal to touch it. */
-  const look = async (name: string): Promise<{ ours: boolean } | null | AddOutcome> => {
+  const look = async (name: string): Promise<{ ours: true } | null | AddOutcome> => {
     let text: string
     try {
       const { stdout, stderr } = await exec(claude, getArgs(name))
@@ -129,10 +161,10 @@ export async function addToClaudeCode(exec: Exec, claude: string | null, port: n
     }
     const found = parseRegistration(text)
     if (!found) return { ok: false, message: `Claude Code already has an MCP server named "${name}" that Huntgry cannot read. Nothing was changed. Check it with claude mcp get ${name}.` }
-    if (!isOurs(found)) {
+    if (!isOurs(found) || !(await registrations.owns(name, found.url))) {
       return {
         ok: false,
-        message: `Claude Code already has a different MCP server named "${name}" (${scrub(found.scope, token)}, ${scrub(found.url, token)}). Nothing was changed: remove or rename it (claude mcp remove ${name}), then try again.`
+        message: `Claude Code already has an MCP server named "${name}" (${scrub(found.scope, token)}, ${scrub(found.url, token)}) that Huntgry did not add. Nothing was changed: if it is an old Huntgry entry, remove it (claude mcp remove ${name} -s user) and try again; otherwise rename it.`
       }
     }
     return { ours: true }
@@ -144,6 +176,7 @@ export async function addToClaudeCode(exec: Exec, claude: string | null, port: n
   if (pending) {
     try {
       await exec(claude, removeArgs(PENDING_NAME))
+      await registrations.forget(PENDING_NAME)
     } catch {
       // Already gone.
     }
@@ -153,9 +186,11 @@ export async function addToClaudeCode(exec: Exec, claude: string | null, port: n
   } catch (err) {
     return { ok: false, message: `Claude Code could not add Huntgry: ${failure(err, token)}. Nothing was changed. ${COPY}` }
   }
+  await registrations.record(PENDING_NAME, url)
   if (existing) {
     try {
       await exec(claude, removeArgs())
+      await registrations.forget(MCP_SERVER_NAME)
     } catch {
       // Already gone: the add below decides.
     }
@@ -165,8 +200,10 @@ export async function addToClaudeCode(exec: Exec, claude: string | null, port: n
   } catch (err) {
     return { ok: false, message: `Claude Code could not add Huntgry as "${MCP_SERVER_NAME}": ${failure(err, token)}. It is registered and working as "${PENDING_NAME}" instead.` }
   }
+  await registrations.record(MCP_SERVER_NAME, url)
   try {
     await exec(claude, removeArgs(PENDING_NAME))
+    await registrations.forget(PENDING_NAME)
   } catch {
     // A harmless duplicate; the next Add removes it.
   }
