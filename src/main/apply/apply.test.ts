@@ -1950,6 +1950,120 @@ describe('application answers (#71)', () => {
       expect(checked(tab)).toBe('n')
       expect(line(service, LABEL)).toMatchObject({ outcome: 'filled', value: 'No' })
     })
+
+    describe('over MCP (#195)', () => {
+      const fills = (tab: FakeTab) => tab.sent.filter((c) => c === AUTOFILL_CHANNELS.fill).length
+      const pick = (tab: FakeTab, value: string) => {
+        const doc = tab.dom.window.document
+        watchUserEdits(doc, { isUserEvent: () => true })
+        const radio = doc.querySelector<HTMLInputElement>(`input[value="${value}"]`)!
+        radio.checked = true
+        radio.dispatchEvent(new tab.dom.window.Event('change', { bubbles: true }))
+      }
+
+      async function mcpSession(deps: AnswersDeps, extra: Partial<ApplyDeps> = {}) {
+        await application({ 'job-description.md': `Engineer\n${POSTING}\n`, 'resume.pdf': '%PDF' })
+        const tab = new FakeTab('', `${POSTING}/apply`)
+        const ctx = setup(tab, undefined, { answers: deps, ...extra })
+        const session = await ctx.service.startForMcp(ID, ws)
+        tab.load(GO(1), `${POSTING}/apply`)
+        await until(ctx.service, 'filled')
+        return { ...ctx, tab, id: session.id }
+      }
+
+      it('keeps what Claude’s start and fill learn in the session (no mapping, no edit saved), with AI answers on; the user’s own Fill saves again', async () => {
+        const { map, calls } = model()
+        const { deps } = answers({}, map)
+        const { service, tab, id } = await mcpSession(deps)
+        // The model's answer is written into this page, as in the app…
+        await vi.waitFor(() => expect(line(service, LABEL)).toMatchObject({ outcome: 'filled', value: 'Yes', suggestedBy: 'model' }))
+        expect(calls).toHaveLength(1)
+        // …but neither it nor the EEO mapping is stored for later applications.
+        expect((await readAnswers(ws)).questions).toEqual({})
+        // The person corrects it in the page, then Claude fills again: kept in the page and the session, not saved.
+        pick(tab, 'n')
+        await service.fillForMcp(id)
+        expect(checked(tab)).toBe('n')
+        expect((await readAnswers(ws)).questions).toEqual({})
+        // The person's own Fill in the app saves what they change from then on.
+        pick(tab, 'y')
+        await service.fill(id)
+        await vi.waitFor(async () => expect(Object.values((await readAnswers(ws)).questions)).toEqual(expect.arrayContaining([expect.objectContaining({ label: LABEL, value: 'Yes', source: 'user' })])))
+      })
+
+      it('fills only a form on a trusted origin, and never over the site’s "submitted" page (the detection stays)', async () => {
+        const { deps } = answers({}, model().map)
+        const { service, tab, id } = await mcpSession(deps, { aiAnswers: async () => false })
+        tab.load(GO(1), 'https://evil.example.com/apply')
+        await until(service, 'ready')
+        const before = fills(tab)
+        await expect(service.fillForMcp(id)).rejects.toThrow('This page is not on the posting’s site, so Huntgry does not fill it for Claude.')
+        expect(fills(tab)).toBe(before)
+        tab.load(fixture('lever-thanks.html'), `${POSTING}/thanks`)
+        await until(service, 'submitted-detected')
+        await expect(service.fillForMcp(id)).rejects.toThrow(/"application submitted" page/)
+        expect(service.current()!.status).toBe('submitted-detected')
+        expect(fills(tab)).toBe(before)
+      })
+
+      it('starts in the workspace it was given and opens nothing once another one is open', async () => {
+        await application({ 'job-description.md': `Engineer\n${POSTING}\n`, 'resume.pdf': '%PDF' })
+        const tab = new FakeTab('', `${POSTING}/apply`)
+        let open = ws
+        const read: string[] = []
+        const { service, opened } = setup(tab, undefined, {
+          workspace: async () => open,
+          values: async (w) => {
+            read.push(w)
+            // The user switches workspace while the profile is read.
+            open = '/another/workspace'
+            return VALUES
+          }
+        })
+        await expect(service.startForMcp(ID, ws)).rejects.toThrow('The workspace open in Huntgry changed; Apply was not started.')
+        expect(read).toEqual([ws])
+        expect(opened).toEqual([])
+        expect(service.current()).toBeNull()
+      })
+
+      it('an answer cancelled before its fill is sent sends nothing to the page', async () => {
+        let gate: (() => void) | null = null
+        let hold = false
+        const { deps } = answers({}, model().map)
+        const { service, tab, id } = await mcpSession(deps, {
+          aiAnswers: async () => false,
+          pickWidgets: async () => {
+            if (hold) await new Promise<void>((r) => (gate = r))
+            return false
+          }
+        })
+        const field = line(service, LABEL)
+        expect(field.outcome).not.toBe('filled')
+        hold = true
+        const pending = service.answerForMcp(id, field.fieldId!, 'Yes')
+        await vi.waitFor(() => expect(gate).not.toBeNull())
+        const before = fills(tab)
+        service.cancel(id)
+        gate!()
+        await expect(pending).rejects.toThrow(/ended or was replaced/)
+        expect(fills(tab)).toBe(before)
+        expect(checked(tab)).toBeUndefined()
+      })
+
+      it('answers an open question and resolves once the page shows it; a filled answer (an AI answer) is refused', async () => {
+        const { map } = model()
+        const { deps } = answers({}, map)
+        const plain = await mcpSession(deps, { aiAnswers: async () => false })
+        const open = line(plain.service, LABEL)
+        const after = await plain.service.answerForMcp(plain.id, open.fieldId!, 'No')
+        expect(after.id).toBe(plain.id)
+        expect(after.report!.fields.find((f) => f.label === LABEL)).toMatchObject({ outcome: 'filled' })
+        expect(checked(plain.tab)).toBe('n')
+        // Never remembered.
+        expect((await readAnswers(ws)).questions).toEqual({})
+        await expect(plain.service.answerForMcp(plain.id, open.fieldId!, 'Yes')).rejects.toThrow('That question is answered on the page already; the user changes it there.')
+      })
+    })
   })
 
   describe('Workday answer-only steps (#136)', () => {

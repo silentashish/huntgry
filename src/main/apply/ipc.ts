@@ -9,7 +9,6 @@ import { localUrlsAllowed } from '../cli/dev-urls'
 import { requireCurrentWorkspace, settingsFile } from '../current-workspace'
 import { loadSettings, saveSettings } from '../workspace/settings'
 import { emit } from '../events'
-import { currentProfilePath } from '../profile/ipc'
 import { readProfile } from '../profile/store'
 import { inspectWorkspace } from '../workspace/inspect'
 import { resolveApplicationFile, resolveApplicationFolder } from '../applications/safe-path'
@@ -160,10 +159,17 @@ const pickSetting = async () => (await loadSettings(settingsFile())).pickDropdow
 /** "Use AI to answer unknown questions" (Settings, #136): on unless the user turned it off. */
 const aiAnswersSetting = async () => (await loadSettings(settingsFile())).aiAnswers !== false
 
+/** The master profile of `ws` (the workspace the session starts in, not whichever is open by the time it is read). */
+async function profileOf(ws: string) {
+  const inspection = await inspectWorkspace(ws)
+  if (!inspection.masterProfile) throw new Error('This workspace has no master profile.')
+  return (await readProfile(join(inspection.path, inspection.masterProfile))).profile
+}
+
 const service = new ApplyService({
   workspace: workspacePath,
-  values: async () => fillValuesFrom((await readProfile(await currentProfilePath())).profile),
-  profile: async () => fillProfileFrom((await readProfile(await currentProfilePath())).profile),
+  values: async (ws) => fillValuesFrom(await profileOf(ws)),
+  profile: async (ws) => fillProfileFrom(await profileOf(ws)),
   answers,
   pickWidgets: pickSetting,
   aiAnswers: aiAnswersSetting,
@@ -229,9 +235,10 @@ export const applyForAutomation = {
 export const applyForMcp = {
   current: () => service.current(),
   workspaceOf: (sessionId?: string) => service.workspaceOf(sessionId),
-  start: (applicationId: string) => service.start(applicationId),
-  fill: (sessionId: string) => service.fill(sessionId),
-  answer: (sessionId: string, fieldId: string, value: string, remember: boolean) => service.answer(sessionId, fieldId, value, remember),
+  privateTerms: (sessionId: string) => service.privateTerms(sessionId),
+  start: (applicationId: string, workspace: string) => service.startForMcp(applicationId, workspace),
+  fill: (sessionId: string) => service.fillForMcp(sessionId),
+  answer: (sessionId: string, fieldId: string, value: string) => service.answerForMcp(sessionId, fieldId, value),
   cancel: (sessionId: string) => service.cancel(sessionId)
 }
 
