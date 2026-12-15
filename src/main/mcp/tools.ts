@@ -352,7 +352,7 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
     {
       title: 'Get a result for review',
       description: 'What the review screen shows for one result: checks, open gaps, proposed reframings, review notes and files. Reading only.',
-      inputSchema: { applicationId: z.string().min(1).max(LIMITS.idChars).describe('applicationId from huntgry_list_reviews.') },
+      inputSchema: { applicationId: z.string().min(1).max(LIMITS.applicationIdChars).describe('applicationId from huntgry_list_reviews.') },
       annotations: READ
     },
     ({ applicationId }) =>
@@ -368,7 +368,8 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
       title: 'Add a job by URL',
       description: 'Fetches a public job posting page and saves it to the open workspace, like Jobs → Add by URL. Only public http(s) addresses are accepted.',
       inputSchema: { url: z.string().min(1).max(2048).describe('The posting URL (https://…).') },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+      // Not idempotent: each call fetches the posting again and merges fresh data into the saved job.
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
     },
     ({ url }) =>
       guarded(async () => {

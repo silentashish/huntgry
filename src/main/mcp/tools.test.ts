@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { job } from '../remote/test-helpers'
 import { fakeDesktop, RUN_ID, type FakeDesktop } from './test-helpers'
-import { DESCRIPTION_CHARS, TOOL_NAMES, filterJobs, projectJobDetail, registerTools } from './tools'
+import { DESCRIPTION_CHARS, TOOL_NAMES, filterJobs, projectJobDetail, registerTools, type McpBackend } from './tools'
 
 /**
  * The MCP tool layer (#193) against the real gateway and fake desktop services, over the SDK's
@@ -47,7 +47,7 @@ describe('tool list', () => {
     }
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
     expect(byName.huntgry_tailor_job.annotations).toMatchObject({ idempotentHint: false, openWorldHint: true })
-    expect(byName.huntgry_add_job_by_url.annotations).toMatchObject({ idempotentHint: true, openWorldHint: true })
+    expect(byName.huntgry_add_job_by_url.annotations).toMatchObject({ idempotentHint: false, openWorldHint: true })
     expect(byName.huntgry_queue_pause.annotations).toMatchObject({ idempotentHint: true, openWorldHint: false })
     expect(byName.huntgry_tailor_job.inputSchema.required).toEqual(['jobIds'])
     expect(byName.huntgry_reply_to_run.inputSchema.required).toEqual(expect.arrayContaining(['runId', 'text']))
@@ -151,6 +151,35 @@ describe('write tools', () => {
       ['claude-mcp', 'queue.setPaused', true],
       ['claude-mcp', 'run.reply', true]
     ])
+  })
+})
+
+describe('review ids', () => {
+  it('a long application id from huntgry_list_reviews works in huntgry_get_review (up to LIMITS.applicationIdChars)', async () => {
+    const long = `engineer/${'acme-'.repeat(60)}/url-1`
+    expect(long.length).toBeGreaterThan(128)
+    const review = { applicationId: long, runId: RUN_ID, title: 'Engineer · Acme', reviewNotes: null, openGaps: [], proposedReframings: [], verify: { ok: true, report: '' }, artifacts: [], revision: 'r1' }
+    const backend: McpBackend = {
+      command: async (name, args) => {
+        if (name === 'review.list') return { items: [{ applicationId: long, runId: RUN_ID, title: 'Engineer · Acme', openGaps: 0, finishedAt: '2026-12-14T00:00:00.000Z' }] }
+        if (name === 'review.get' && (args as { applicationId: string }).applicationId === long) return review
+        throw new Error(`unexpected ${name}`)
+      },
+      jobs: async () => []
+    }
+    const server = new McpServer({ name: 'huntgry', version: 'test' })
+    registerTools(server, backend)
+    const [a, b] = InMemoryTransport.createLinkedPair()
+    const c = new Client({ name: 'test', version: '1' })
+    await Promise.all([server.connect(a), c.connect(b)])
+    const list = (await c.callTool({ name: 'huntgry_list_reviews', arguments: {} })) as CallToolResult
+    const id = (list.structuredContent as { items: { applicationId: string }[] }).items[0].applicationId
+    const detail = (await c.callTool({ name: 'huntgry_get_review', arguments: { applicationId: id } })) as CallToolResult
+    expect(detail.isError).toBeFalsy()
+    expect(detail.structuredContent).toMatchObject({ applicationId: long, revision: 'r1' })
+    const tooLong = (await c.callTool({ name: 'huntgry_get_review', arguments: { applicationId: 'x'.repeat(601) } })) as CallToolResult
+    expect(tooLong.isError).toBe(true)
+    await c.close()
   })
 })
 
