@@ -1,0 +1,156 @@
+import { app, clipboard, ipcMain, safeStorage } from 'electron'
+import { execFile } from 'node:child_process'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { MCP_CHANNELS, type McpAddResult, type McpApi, type McpState } from '@shared/mcp-types'
+import { claudeConfigDirFor, findClaude } from '../cli/env'
+import { settingsFile } from '../current-workspace'
+import type { Cipher } from '../remote/credentials'
+import { MCP_CALLER, type Gateway } from '../remote/gateway'
+import { remoteGateway } from '../remote/ipc'
+import { requireBoolean } from '../remote/validate'
+import { addCommand, addToClaudeCode, maskedAddCommand, type Exec } from './claude'
+import { mcpUrl, startMcpHttpServer, type McpHttpServer } from './http'
+import { readMcpSettings, setMcpEnabled } from './settings'
+import { McpTokenStore } from './token'
+import type { McpBackend } from './tools'
+
+/**
+ * Wires the local MCP server (#193) into the app: the switch in `settings.json`, the token
+ * in `userData/mcp/token.json` (`safeStorage`), the server bound to the remote gateway as the
+ * `Claude (MCP)` caller, and the `McpApi` for Settings. Off by default: nothing listens until
+ * the switch is turned on, and turning it off closes the listener.
+ */
+
+const cipher: Cipher = {
+  available: () => safeStorage.isEncryptionAvailable(),
+  encrypt: (text) => safeStorage.encryptString(text),
+  decrypt: (blob) => safeStorage.decryptString(blob)
+}
+
+let tokens: McpTokenStore | null = null
+const tokenStore = (): McpTokenStore => (tokens ??= new McpTokenStore(join(app.getPath('userData'), 'mcp'), cipher))
+
+let server: McpHttpServer | null = null
+/** The token the running server accepts; replaced in place on regenerate (the server reads it per request). */
+let token: string | null = null
+let lastError: string | undefined
+/** One apply at a time: a switch flipped twice quickly must not start two listeners. */
+let applying: Promise<void> = Promise.resolve()
+
+const backendFor = (gateway: Gateway): McpBackend => ({
+  command: (name, args) => gateway.local(MCP_CALLER, name, args),
+  jobs: () => gateway.localJobs(MCP_CALLER)
+})
+
+async function stopServer(): Promise<void> {
+  const running = server
+  server = null
+  await running?.close()
+}
+
+/** Starts or stops the listener to match the saved switch. Never rejects: a failure is kept for Settings. */
+function apply(): Promise<void> {
+  const run = async () => {
+    const settings = await readMcpSettings(settingsFile())
+    if (!settings.enabled) {
+      await stopServer()
+      token = null
+      lastError = undefined
+      return
+    }
+    if (server && server.port === settings.port) return
+    await stopServer()
+    try {
+      token = await tokenStore().ensure()
+      const gateway = await remoteGateway()
+      server = await startMcpHttpServer({ backend: backendFor(gateway), token: () => token, port: settings.port, version: app.getVersion() })
+      lastError = undefined
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'The MCP server could not start.'
+      console.error('[mcp] could not start:', lastError)
+    }
+  }
+  applying = applying.then(run, run)
+  return applying
+}
+
+async function currentState(): Promise<McpState> {
+  const settings = await readMcpSettings(settingsFile())
+  const state: McpState = {
+    enabled: settings.enabled,
+    listening: server !== null,
+    url: mcpUrl(settings.port),
+    maskedCommand: maskedAddCommand(settings.port),
+    claudeFound: (await findClaude()) !== null
+  }
+  if (settings.enabled && lastError) state.error = lastError
+  return state
+}
+
+/** The token of the running server, or why there is none. */
+function requireRunning(): { port: number; token: string } {
+  if (!server || !token) throw new Error('Turn on the MCP server first.')
+  return { port: server.port, token }
+}
+
+/** `claude` without the variables of a parent Claude Code session, on the account chosen in Settings → Agents. */
+function claudeEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k === 'CLAUDECODE' || k.startsWith('CLAUDE_CODE_') || k === 'ELECTRON_RUN_AS_NODE') continue
+    env[k] = v
+  }
+  const configDir = claudeConfigDirFor(process.env)
+  if (configDir) env.CLAUDE_CONFIG_DIR = configDir
+  return env
+}
+
+const run = promisify(execFile)
+const exec: Exec = async (file, args) => {
+  const { stdout, stderr } = await run(file, [...args], { env: claudeEnv(), timeout: 30_000, maxBuffer: 1 << 20 })
+  return { stdout: String(stdout), stderr: String(stderr) }
+}
+
+const api: McpApi = {
+  state: currentState,
+  setEnabled: async (enabled) => {
+    await setMcpEnabled(settingsFile(), requireBoolean(enabled))
+    await apply()
+    return currentState()
+  },
+  regenerateToken: async () => {
+    const next = await tokenStore().rotate()
+    // The running server reads `token` per request: the old one is refused from the next request on.
+    if (server) token = next
+    return currentState()
+  },
+  addToClaudeCode: async (): Promise<McpAddResult> => {
+    const { port, token: current } = requireRunning()
+    const outcome = await addToClaudeCode(exec, await findClaude(), port, current)
+    return { ...outcome, state: await currentState() }
+  },
+  copyCommand: async () => {
+    const { port, token: current } = requireRunning()
+    clipboard.writeText(addCommand(port, current))
+  }
+}
+
+/** Starts the server when the switch is on (app start). */
+export function startMcp(): Promise<void> {
+  return apply()
+}
+
+/** Closes the listener (quit), before the queue and runs stop. */
+export async function stopMcp(): Promise<void> {
+  await applying.catch(() => undefined)
+  await stopServer()
+}
+
+export function registerMcpIpc(): void {
+  ipcMain.handle(MCP_CHANNELS.state, () => api.state())
+  ipcMain.handle(MCP_CHANNELS.setEnabled, (_e, v: unknown) => api.setEnabled(v as boolean))
+  ipcMain.handle(MCP_CHANNELS.regenerateToken, () => api.regenerateToken())
+  ipcMain.handle(MCP_CHANNELS.addToClaudeCode, () => api.addToClaudeCode())
+  ipcMain.handle(MCP_CHANNELS.copyCommand, () => api.copyCommand())
+}

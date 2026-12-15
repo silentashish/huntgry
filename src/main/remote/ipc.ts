@@ -284,6 +284,13 @@ export function startRemote(): Promise<void> {
   return starting
 }
 
+/** The gateway, once the remote layer started (#193: the local MCP server is its second caller on this Mac). */
+export async function remoteGateway(): Promise<Gateway> {
+  await startRemote()
+  if (!gateway) throw new Error('Remote control could not start. Restart Huntgry and check the logs.')
+  return gateway
+}
+
 /** Settings may call before `startRemote` finished (or after it failed). */
 async function started(): Promise<RemoteApi> {
   await startRemote()

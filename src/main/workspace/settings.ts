@@ -23,6 +23,8 @@ export interface AppSettings {
    * the command TTLs (seconds) default to 2 h for costly commands and 24 h for the rest (read through `remote/settings.ts`).
    */
   remote?: { enabled?: boolean; notificationDetails?: boolean; transcripts?: boolean; costlyTtlSeconds?: number; defaultTtlSeconds?: number }
+  /** Settings → Claude (MCP) (#193): the local MCP server is off unless enabled; read through `mcp/settings.ts`. */
+  mcp?: { enabled?: boolean; port?: number }
   /** Settings → Pricing (#44): prices the user changed or added; the bundled table fills in the rest. */
   pricing?: PricingOverrides
   /** Apply (#71): pick remembered answers in dropdowns and button groups automatically; on unless set to false. */

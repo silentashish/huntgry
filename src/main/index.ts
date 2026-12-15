@@ -12,6 +12,7 @@ import { initPipeline, stopPipeline } from './pipeline/ipc'
 import { initAutomation, stopAutomation } from './automation/ipc'
 import { setReviewAuthorityRoot } from './review/authority'
 import { stopQueue } from './queue/ipc'
+import { startMcp, stopMcp } from './mcp/ipc'
 import { startRemote, stopRemote } from './remote/ipc'
 import { registerIpcHandlers } from './ipc'
 
@@ -102,6 +103,8 @@ app.whenReady().then(() => {
   initAutomation()
   // The relay session (ADR-0001): outbound only, off until enabled in Settings.
   void startRemote()
+  // Claude (MCP) (#193): a loopback-only server for Claude Code, off until enabled in Settings.
+  void startMcp()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
@@ -126,7 +129,9 @@ app.on('will-quit', (event) => {
   event.preventDefault()
   // The queue stops following its runs first, so they reload as interrupted, not cancelled.
   // The remote session closes after the queue and the runs, so a phone's last command is not cut mid-way.
-  void stopPipeline()
+  // The MCP listener closes first: Claude cannot queue anything while the rest shuts down.
+  void stopMcp()
+    .then(stopPipeline)
     .then(stopQueue)
     .then(stopAllRuns)
     .then(stopRemote)

@@ -11,6 +11,7 @@ import { registerPipelineIpc } from './pipeline/ipc'
 import { registerProfileIpc } from './profile/ipc'
 import { registerQueueIpc } from './queue/ipc'
 import { registerReviewIpc } from './review/ipc'
+import { registerMcpIpc } from './mcp/ipc'
 import { registerRemoteIpc } from './remote/ipc'
 import { registerWorkspaceIpc } from './workspace/ipc'
 
@@ -34,4 +35,5 @@ export function registerIpcHandlers(): void {
   registerPipelineIpc()
   registerAutomationIpc()
   registerRemoteIpc()
+  registerMcpIpc()
 }
