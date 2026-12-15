@@ -201,9 +201,9 @@ describe('Gateway.local: add by URL budget', () => {
 })
 
 describe('Gateway.local: job reads', () => {
-  it('localJob finds a job by id or alias; an unknown id and a rate-limited read are audited refusals', async () => {
-    expect((await d.gateway.localJob(MCP_CALLER, 'url:1')).title).toBe('Backend Engineer')
-    const missing = await refusal(d.gateway.localJob(MCP_CALLER, 'url:nope'))
+  it('localJobDetail finds a job by id or alias; an unknown id and a rate-limited read are audited refusals', async () => {
+    expect((await d.gateway.localJobDetail(MCP_CALLER, 'url:1')).job.title).toBe('Backend Engineer')
+    const missing = await refusal(d.gateway.localJobDetail(MCP_CALLER, 'url:nope'))
     expect(missing).toMatchObject({ code: 'invalid', message: 'No saved job has this id. List the jobs with huntgry_list_jobs.' })
     // Two reads so far: 28 more fill the 30-a-minute budget.
     for (let i = 0; i < 28; i++) await d.gateway.localJobs(MCP_CALLER)
@@ -260,5 +260,90 @@ describe('Gateway.local: the Board (#193 added scope)', () => {
     expect(await d.gateway.localOpen(MCP_CALLER, { jobId: 'indeed:2' })).toMatchObject({ page: 'jobs', jobId: 'indeed:2' })
     await refusal(d.gateway.localOpen(MCP_CALLER, { jobId: 'url:nope' }))
     expect((await d.auditLines()).map((l) => [l.name, l.ok])).toEqual([['board.open', false]])
+  })
+})
+
+describe('Gateway.local: review round 2', () => {
+  /** An audit log whose write-ahead append waits for `release` (the fsync window). */
+  function slowStart() {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let entered!: () => void
+    const waiting = new Promise<void>((r) => (entered = r))
+    const open = (workspace: string) => {
+      const log = new AuditLog(auditFile(workspace))
+      const start = log.start.bind(log)
+      log.start = async (e) => {
+        entered()
+        await gate
+        return start(e)
+      }
+      return log
+    }
+    return { open, release, waiting }
+  }
+
+  it('re-checks the card after the write-ahead entry: a card that changed meanwhile is not moved', async () => {
+    const slow = slowStart()
+    await d.cleanup()
+    d = await fakeDesktop({ openAudit: slow.open })
+    const move = d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, 'applied')
+    await slow.waiting
+    // Automation prepares the form meanwhile: the card is now in Ready to submit, where Applied is refused.
+    d.readyToSubmit = ['backend-engineer/acme/url-1']
+    slow.release()
+    const err = await refusal(move)
+    expect(err.code).toBe('stale')
+    expect(err.message).toMatch(/^The card changed on the Board while this move was waiting, so nothing was written\. On the Board, "Backend Engineer" cannot move from Ready to submit to Applied\./)
+    expect(d.calls).not.toContain('board.setApplicationStatus')
+    expect((await d.auditLines()).map((l) => (l.started ? 'started' : l.ok))).toEqual(['started', false])
+  })
+
+  it('moves of the same card run one at a time', async () => {
+    const order: string[] = []
+    const set = d.services.board!.setApplicationStatus
+    d.services.board!.setApplicationStatus = async (w, id, status) => {
+      order.push(`start ${status}`)
+      await new Promise((r) => setTimeout(r, 20))
+      await set(w, id, status)
+      order.push(`end ${status}`)
+    }
+    const [a, b] = await Promise.all([d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, 'applied'), d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, 'interviewing')])
+    expect(order).toEqual(['start applied', 'end applied', 'start interviewing', 'end interviewing'])
+    expect([a.changed, b.changed, b.before.column]).toEqual([true, true, 'applied'])
+  })
+
+  it('stopLocal refuses writes not yet at their write-ahead entry and waits for those past it', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let entered!: () => void
+    const inService = new Promise<void>((r) => (entered = r))
+    const setPaused = d.services.queue.setPaused
+    d.services.queue.setPaused = async (w, paused) => {
+      entered()
+      await gate
+      return setPaused(w, paused)
+    }
+    const committed = local('queue.setPaused', { paused: true })
+    await inService
+    let stopped = false
+    const stopping = d.gateway.stopLocal().then(() => (stopped = true))
+    // A new write is refused at its commit boundary; reads still answer.
+    expect((await refusal(local('queue.setPaused', { paused: false }))).message).toBe('Huntgry is turning the MCP server off; this command was not run.')
+    expect((await refusal(d.gateway.localMove(MCP_CALLER, { jobId: 'url:1' }, 'applied'))).message).toBe('Huntgry is turning the MCP server off; this command was not run.')
+    await new Promise((r) => setTimeout(r, 30))
+    expect(stopped).toBe(false)
+    release()
+    await committed
+    await stopping
+    expect(stopped).toBe(true)
+    const outcomes = (await d.auditLines()).filter((l) => !l.started).map((l) => [l.name, l.ok])
+    expect(outcomes).toEqual([
+      ['queue.setPaused', false],
+      ['board.move', false],
+      ['queue.setPaused', true]
+    ])
+    d.gateway.resumeLocal()
+    expect(await local('queue.setPaused', { paused: false })).toMatchObject({ paused: false })
   })
 })
