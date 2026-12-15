@@ -45,7 +45,9 @@ const backendFor = (gateway: Gateway): McpBackend => ({
   jobDetail: (id) => gateway.localJobDetail(MCP_CALLER, id),
   board: () => gateway.localBoard(MCP_CALLER),
   move: (target, status) => gateway.localMove(MCP_CALLER, target, status),
-  open: (target) => gateway.localOpen(MCP_CALLER, target)
+  open: (target) => gateway.localOpen(MCP_CALLER, target),
+  applyStatus: () => gateway.localApplyStatus(MCP_CALLER),
+  apply: (action, args) => gateway.localApply(MCP_CALLER, action, args)
 })
 
 /** The gateway the server calls (the app's one), once it was started. */
