@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import type { Job } from '@shared/jobs-types'
 import { profileSignals } from '@shared/job-relevance'
 import { emptyProfile } from '@shared/master-profile'
-import type { OpenTarget } from '@shared/mcp-types'
+import type { OpenOutcome, OpenTarget } from '@shared/mcp-types'
 import { updateApplicationTracking } from '../applications/track'
 import { scanApplications } from '../applications/scan'
 import type { QueueState } from '@shared/queue-types'
@@ -36,6 +36,8 @@ export interface FakeDesktop {
   opened: OpenTarget[]
   /** Application ids Automation prepared (the Board's Ready to submit). */
   readyToSubmit: string[]
+  /** What the fake window answers an open request with (default `opened`). */
+  openOutcome: OpenOutcome
   /** Folder of the saved job `url:1`'s application (`backend-engineer/acme/url-1`). */
   acmeFolder: string
   runs: RunSummary[]
@@ -74,7 +76,8 @@ export async function fakeDesktop(opts: { openAudit?: (workspace: string) => Aud
     jobs: [job('url:1', { title: 'Backend Engineer', company: 'Acme', location: 'Berlin', salary: '€80k', tags: ['go'] }), job('indeed:2', { title: 'Data Engineer', company: 'Beta', tailoredAt: '2026-12-01T00:00:00.000Z' }), job('url:3', { title: 'Designer', company: 'Gamma', dismissed: true })],
     queue: queueState({ paused: false }),
     runs: [run({ id: RUN_ID, status: 'waiting' })],
-    readyToSubmit: [] as string[]
+    readyToSubmit: [] as string[],
+    openOutcome: 'opened' as OpenOutcome
   }
   const record =
     <A extends unknown[], R>(name: string, body: (...args: A) => R) =>
@@ -162,8 +165,9 @@ export async function fakeDesktop(opts: { openAudit?: (workspace: string) => Aud
         desk.jobs = desk.jobs.map((j) => (j.id === id ? { ...j, dismissed, ...(dismissed ? { dismissedAt: new Date(now.value).toISOString() } : {}) } : j))
         calls.push('board.refresh')
       }),
-      open: record('board.open', async (target: OpenTarget) => {
+      open: record('board.open', async (target: OpenTarget): Promise<OpenOutcome> => {
         opened.push(target)
+        return desk.openOutcome
       })
     },
     transcripts: () => true,
@@ -177,7 +181,7 @@ export async function fakeDesktop(opts: { openAudit?: (workspace: string) => Aud
     gateway,
     backend: {
       command: (name, args) => gateway.local(MCP_CALLER, name, args),
-      job: (id) => gateway.localJob(MCP_CALLER, id),
+      jobDetail: (id) => gateway.localJobDetail(MCP_CALLER, id),
       board: () => gateway.localBoard(MCP_CALLER),
       move: (target, status) => gateway.localMove(MCP_CALLER, target, status),
       open: (target) => gateway.localOpen(MCP_CALLER, target)
@@ -189,6 +193,12 @@ export async function fakeDesktop(opts: { openAudit?: (workspace: string) => Aud
     },
     set readyToSubmit(ids: string[]) {
       desk.readyToSubmit = ids
+    },
+    get openOutcome() {
+      return desk.openOutcome
+    },
+    set openOutcome(outcome: OpenOutcome) {
+      desk.openOutcome = outcome
     },
     calls,
     get jobs() {

@@ -20,9 +20,8 @@ import {
   type RunPage,
   type StatusSummary
 } from '@shared/remote'
-import type { OpenTarget } from '@shared/mcp-types'
-import { BOARD_STATUSES, boardInfoByJob, boardOf, boardInfo, type BoardInfo, type BoardSnapshot, type BoardStatus } from '../remote/board-view'
-import type { LocalCommandName } from '../remote/gateway'
+import { BOARD_STATUSES, boardInfoByJob, boardOf, boardInfo, selectable, type BoardInfo, type BoardSnapshot, type BoardStatus } from '../remote/board-view'
+import type { LocalCommandName, MoveResult, OpenResult } from '../remote/gateway'
 import { projectJob } from '../remote/project'
 
 /**
@@ -40,14 +39,14 @@ import { projectJob } from '../remote/project'
 /** What the tools call: the gateway bound to the MCP caller (see `ipc.ts`), or a fake in tests. */
 export interface McpBackend {
   command(name: LocalCommandName, args?: unknown): Promise<unknown>
-  /** One saved job by id or alias; an unknown id is a refusal the gateway audits. */
-  job(jobId: string): Promise<Job>
+  /** One saved job by id or alias and its Board line, from one workspace in one read; an unknown id is an audited refusal. */
+  jobDetail(jobId: string): Promise<{ job: Job; board: BoardInfo | null }>
   /** What the Board page loads: saved jobs, applications, queue, prepared forms, profile signals. */
   board(): Promise<BoardSnapshot>
   /** The Board's own move of a job or application to a status (audited, rate-limited). */
-  move(target: Target, status: BoardStatus): Promise<{ before: BoardInfo; after: BoardInfo; changed: boolean }>
-  /** Focuses the window with that job open (Saved drawer, or its Board card). */
-  open(target: Target): Promise<OpenTarget & { info: BoardInfo }>
+  move(target: Target, status: string): Promise<MoveResult>
+  /** Focuses the window with that job open (Saved drawer, or its Board card); says what the window did. */
+  open(target: Target): Promise<OpenResult>
 }
 
 /** A saved job (`jobId`) or an application (`applicationId`): exactly one. */
@@ -67,7 +66,9 @@ type JobStatus = (typeof JOB_STATUSES)[number]
 const CONFIRM = 'Before calling it, show the user the numbered list and confirm which item they mean (by its number), then pass that item\'s id.'
 
 const runId = z.string().min(1).max(LIMITS.idChars).describe('A run id, as huntgry_list_runs or huntgry_queue shows it (e.g. 20261214-101500-a1b2c3).')
-const jobId = z.string().min(1).max(LIMITS.jobIdChars).describe('A saved job id, as huntgry_list_jobs shows it in brackets (e.g. url:3f9a1c or indeed:abc123).')
+/** As long as a saved job id may be (`JOB_ID_PATTERN`: a source and up to 200 characters); the gateway checks the pattern. */
+const SAVED_JOB_ID_CHARS = 256
+const jobId = z.string().min(1).max(SAVED_JOB_ID_CHARS).describe('A saved job id, as huntgry_list_jobs shows it in brackets (e.g. url:3f9a1c or indeed:abc123).')
 const applicationId = z.string().min(1).max(LIMITS.applicationIdChars).describe('An application id, as huntgry_list_applications shows it in brackets (for an application with no saved job).')
 
 /** `{ jobId }` or `{ applicationId }` from tool arguments, exactly one. */
@@ -310,8 +311,10 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
     },
     ({ jobId: id }) =>
       guarded(async () => {
-        const d = projectJobDetail(await backend.job(id))
-        const board = boardInfoByJob(await backend.board()).get(d.id) ?? null
+        // One read: the job and its Board line come from the same workspace and snapshot.
+        const detail = await backend.jobDetail(id)
+        const d = projectJobDetail(detail.job)
+        const board = detail.board
         const text = [
           `${line(d.title, d.company, d.location)} [${d.id}]`,
           line(d.remote ? 'remote' : null, d.salary, d.source, d.tailored ? 'tailored' : null, d.dismissed ? 'dismissed' : null),
@@ -342,21 +345,27 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
       guarded(async () => {
         const snapshot = await backend.board()
         const board = boardOf(snapshot)
+        // Only cards the job tools can act on get a number; a queue item whose saved job is gone is listed for information.
         let n = 0
         const columns = board.columns.map((c) => ({
           id: c.id,
           label: c.label,
-          cards: c.cards.map((card) => ({ n: ++n, ...boardInfo(card, snapshot.signals) }))
+          cards: c.cards.map((card) => {
+            const info = boardInfo(card, snapshot.signals)
+            return selectable(info) ? { n: ++n, ...info } : { n: null, ...info }
+          })
         }))
+        const ref = (card: BoardInfo) => (card.jobId ? card.jobId : card.applicationId ? `application ${card.applicationId}` : `queue item ${card.queueItemId}${card.runId ? `, run ${card.runId}` : ''}; no saved job`)
         const text = [
           ...columns.flatMap((c) =>
             c.cards.length === 0
               ? []
-              : [`${c.label} (${c.cards.length}):`, ...c.cards.map((card) => `${card.n}. ${line(card.title, card.company)} [${card.jobId ?? `application ${card.applicationId}`}]${boardLine({ ...card, columnLabel: '' }) ? ` · ${boardLine({ ...card, columnLabel: '' })}` : ''}`)]
+              : [`${c.label} (${c.cards.length}):`, ...c.cards.map((card) => `${card.n === null ? '-' : `${card.n}.`} ${line(card.title, card.company)} [${ref(card)}]${boardLine({ ...card, columnLabel: '' }) ? ` · ${boardLine({ ...card, columnLabel: '' })}` : ''}`)]
           ),
           board.hiddenArchived ? `…and ${board.hiddenArchived} archived more than a week ago.` : ''
         ].filter(Boolean)
-        return ok(n === 0 ? 'The Board is empty.' : text.join('\n'), { columns, hiddenArchived: board.hiddenArchived })
+        const cards = columns.reduce((k, c) => k + c.cards.length, 0)
+        return ok(cards === 0 ? 'The Board is empty.' : text.join('\n'), { columns, hiddenArchived: board.hiddenArchived })
       })
   )
 
@@ -370,16 +379,20 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
       inputSchema: {
         jobId: jobId.optional(),
         applicationId: applicationId.optional(),
-        status: z.enum(BOARD_STATUSES).describe('The Board status to move it to.')
+        // The allowed values are advertised, but any string reaches the handler: an unknown one gets the app's
+        // message and is recorded as a refused move, not a bare schema error.
+        status: z.union([z.enum(BOARD_STATUSES), z.string().max(64)]).describe(`The Board status to move it to: ${BOARD_STATUSES.join(', ')}.`)
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     (a) =>
       guarded(async () => {
-        const { before, after, changed } = await backend.move(targetOf(a), a.status)
+        const { before, after, changed, refreshed } = await backend.move(targetOf(a), a.status)
         const what = line(after.title, after.company)
-        const text = changed ? `Moved ${what} from ${before.columnLabel} to ${after.columnLabel}.${after.appliedAt && after.boardStatus === 'applied' ? ` Applied ${after.appliedAt}.` : ''}` : `${what} is already in ${after.columnLabel}; nothing changed.`
-        return ok(text, { changed, before, after })
+        const text = !changed
+          ? `${what} is already in ${after.columnLabel}; nothing changed.`
+          : `Moved ${what} from ${before.columnLabel} to ${after.columnLabel}.${after.appliedAt && after.boardStatus === 'applied' ? ` Applied ${after.appliedAt}.` : ''}${refreshed ? '' : ' (The move is saved; the Board could not be read back to show it.)'}`
+        return ok(text, { changed, refreshed, before, after })
       })
   )
 
@@ -395,7 +408,14 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
       guarded(async () => {
         const opened = await backend.open(targetOf(a))
         const where = opened.page === 'board' ? 'its card on the Board' : 'its drawer on Jobs → Saved'
-        return ok(`Opened ${line(opened.info.title, opened.info.company)} in Huntgry (${where}).`, { ...opened })
+        const what = line(opened.info.title, opened.info.company)
+        const text = {
+          opened: `Opened ${what} in Huntgry (${where}).`,
+          pending: `Huntgry is asking you to confirm leaving unsaved changes; ${what} opens (${where}) only if you confirm.`,
+          busy: `Huntgry is showing a confirmation already, so nothing was opened. Answer it in the app, then ask again.`,
+          unconfirmed: `Asked Huntgry to open ${what} (${where}), but the window did not confirm it (is a workspace open?).`
+        }[opened.outcome]
+        return ok(opened.repeated ? `${text} (Already asked a moment ago; not sent again.)` : text, { ...opened })
       })
   )
 
@@ -497,7 +517,8 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
       title: 'Tailor resumes for saved jobs',
       description: 'Adds saved jobs to the tailoring queue, like Tailor on the Jobs page. Each run uses the agent (and costs what a run costs), ends in Review, and is never submitted anywhere. ' + CONFIRM,
       inputSchema: {
-        jobIds: z.array(jobId).min(1).max(REMOTE_MAX_JOBS).describe('Saved job ids to tailor for.'),
+        // The queue's own limit (the phone protocol's `LIMITS.jobIdChars`): a longer id is refused by the queue's guard.
+        jobIds: z.array(z.string().min(1).max(LIMITS.jobIdChars)).min(1).max(REMOTE_MAX_JOBS).describe(`Saved job ids to tailor for, as huntgry_list_jobs shows them (at most ${LIMITS.jobIdChars} characters each).`),
         coverLetter: z.boolean().optional().describe('Also write a cover letter (default true).'),
         dateStyle: z.enum(REMOTE_DATE_STYLES).optional().describe('Where dates go on the resume: right (default) or inline.'),
         notes: z.string().max(LIMITS.textBytes).optional().describe('Notes for the agent (what to emphasise).'),

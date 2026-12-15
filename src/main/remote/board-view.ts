@@ -22,7 +22,11 @@ export interface BoardSnapshot {
   signals: ProfileSignals | null
 }
 
-/** A job's place on the Board: its application's status, or `not-started` when it has none. */
+/**
+ * A job's application status, or `not-started` when it has no application (AC 7). Where the card
+ * is (To do, Archived, Tailoring…) is the separate `column`: a dismissed saved job is
+ * `not-started` in Archived, and Restore moves it back to To do.
+ */
 export const BOARD_STATUSES = ['not-started', ...APPLICATION_STATUSES] as const
 export type BoardStatus = (typeof BOARD_STATUSES)[number]
 
@@ -75,16 +79,27 @@ export interface BoardInfo {
   matchEstimate?: true
   /** After tailoring (#151): how much of what the job asks the resume covers. */
   resumeCoverage?: number
+  /** A Tailoring / Needs review card: its queue item and run. */
+  queueItemId?: string
+  runId?: string
 }
+
+/** Whether a card can be picked by the job tools (it has a saved job or an application). */
+export const selectable = (b: BoardInfo): boolean => !!b.jobId || !!b.applicationId
 
 export function boardInfo(card: BoardCard, signals: ProfileSignals | null, now = new Date()): BoardInfo {
   const app = appOf(card)
-  const boardStatus: BoardStatus = app ? app.tracking.status : card.kind === 'job' && card.job.dismissed ? 'archived' : 'not-started'
+  const boardStatus: BoardStatus = app ? app.tracking.status : 'not-started'
   const info: BoardInfo = { boardStatus, column: card.column, columnLabel: BOARD_COLUMN_LABEL[card.column], title: card.title }
-  const company = card.job?.company || app?.company
+  // A queue item whose saved job is gone keeps the company the Board shows under its title.
+  const company = card.job?.company || app?.company || (card.kind === 'queue' ? card.subtitle : '')
   if (company) info.company = company
   if (card.job) info.jobId = card.job.id
   if (app) info.applicationId = app.id
+  if (card.kind === 'queue') {
+    info.queueItemId = card.item.id
+    if (card.item.runId) info.runId = card.item.runId
+  }
   if (app?.tracking.appliedAt) info.appliedAt = app.tracking.appliedAt
   if (card.job && signals) {
     const match = jobMatch(card.job, signals, undefined, now)
@@ -115,6 +130,7 @@ export type MovePlan = { kind: 'already' } | { kind: 'move'; move: BoardMove; to
 export function planMove(card: BoardCard, status: BoardStatus): MovePlan {
   const to = STATUS_COLUMN[status]
   if (card.column === to) return { kind: 'already' }
+  // A dismissed saved job with no application is `not-started` (in Archived): `not-started` restores it.
   const move = moveFor(card, to)
   if (move) return { kind: 'move', move, to }
   const targets = moveTargets(card).map((c) => BOARD_COLUMN_LABEL[c])

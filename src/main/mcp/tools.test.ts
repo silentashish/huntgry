@@ -184,7 +184,7 @@ describe('review ids', () => {
         if (name === 'review.get' && (args as { applicationId: string }).applicationId === long) return review
         throw new Error(`unexpected ${name}`)
       },
-      job: async () => {
+      jobDetail: async () => {
         throw new Error('unexpected job')
       },
       board: async () => {
@@ -220,7 +220,8 @@ describe('Board status (#193 added scope, AC 7)', () => {
     expect(jobs.map((j) => [j.n, j.id, j.board.boardStatus, j.board.columnLabel])).toEqual([
       [1, 'url:1', 'generated', 'Ready to apply'],
       [2, 'indeed:2', 'not-started', 'To do'],
-      [3, 'url:3', 'archived', 'Archived']
+      // Dismissed, no application: not started (AC 7), its card in Archived.
+      [3, 'url:3', 'not-started', 'Archived']
     ])
     expect(jobs[0].board.applicationId).toBe(ACME_APP)
     expect(typeof jobs[0].board.matchScore).toBe('number')
@@ -231,8 +232,8 @@ describe('Board status (#193 added scope, AC 7)', () => {
   it('the boardStatus filter', async () => {
     const ids = async (boardStatus: string) => ((await call('huntgry_list_jobs', { boardStatus })).structuredContent as { jobs: { id: string }[] }).jobs.map((j) => j.id)
     expect(await ids('generated')).toEqual(['url:1'])
-    expect(await ids('not-started')).toEqual(['indeed:2'])
-    expect(await ids('archived')).toEqual(['url:3'])
+    expect(await ids('not-started')).toEqual(['indeed:2', 'url:3'])
+    expect(await ids('archived')).toEqual([])
     expect(await ids('applied')).toEqual([])
   })
 
@@ -252,9 +253,13 @@ describe('Board status (#193 added scope, AC 7)', () => {
     expect(where[OMEGA_APP]?.[0]).toBe('applied')
     expect(columns.find((c) => c.id === 'applied')!.cards[0]).toMatchObject({ applicationId: OMEGA_APP, appliedAt: '2026-12-01' })
     expect(text(r)).toMatch(/^Applied \(1\):\n\d+\. Product Designer · Omega \[application designer\/omega\/x9\] · applied 2026-12-01/m)
-    // Numbers run 1…n over the whole Board.
-    const numbers = columns.flatMap((c) => c.cards.map((card) => card.n))
+    // Numbers run 1…n over the cards the job tools can pick; a queue item whose saved job is gone has none.
+    const numbers = columns.flatMap((c) => c.cards.map((card) => card.n)).filter((x) => x !== null)
     expect(numbers).toEqual(numbers.map((_, i) => i + 1))
+    const orphan = columns.find((c) => c.id === 'tailoring')!.cards[0] as { n: number | null; queueItemId?: string }
+    expect(orphan).toMatchObject({ n: null, queueItemId: 'q-20260930-010203-a1b2c3' })
+    expect(text(r)).toMatch(/^- Engineer · Acme \[queue item q-20260930-010203-a1b2c3; no saved job\]/m)
+    expect(text(r)).not.toContain('undefined')
   })
 })
 
@@ -332,17 +337,101 @@ describe('huntgry_open_job (AC 9)', () => {
   it('opens a job with an application on the Board, and a saved job in the Saved drawer', async () => {
     const board = await call('huntgry_open_job', { jobId: 'url:1' })
     expect(text(board)).toBe('Opened Backend Engineer · Acme in Huntgry (its card on the Board).')
+    d.now.value += 2_000
     const saved = await call('huntgry_open_job', { jobId: 'indeed:2' })
     expect(text(saved)).toBe('Opened Data Engineer · Beta in Huntgry (its drawer on Jobs → Saved).')
+    d.now.value += 2_000
     await call('huntgry_open_job', { applicationId: OMEGA_APP })
     expect(d.opened).toEqual([
       { page: 'board', applicationId: ACME_APP },
       { page: 'jobs', jobId: 'indeed:2' },
       { page: 'board', applicationId: OMEGA_APP }
     ])
+    d.now.value += 2_000
     const missing = await call('huntgry_open_job', { jobId: 'url:nope' })
     expect(missing.isError).toBe(true)
     expect(d.opened).toHaveLength(3)
+  })
+})
+
+describe('review round 2', () => {
+  it('an unknown status reaches the handler: the app’s message, recorded as a refused move', async () => {
+    const r = await call('huntgry_set_job_status', { jobId: 'url:1', status: 'hired' })
+    expect(r.isError).toBe(true)
+    expect(text(r)).toBe('Unknown status. Use one of: not-started, generated, applied, interviewing, offer, rejected, archived.')
+    expect((await d.auditLines()).map((l) => [l.deviceId, l.name, l.ok])).toEqual([['claude-mcp', 'board.move', false]])
+    // The allowed values are still advertised.
+    const tool = (await client.listTools()).tools.find((t) => t.name === 'huntgry_set_job_status')!
+    expect(JSON.stringify(tool.inputSchema.properties!.status)).toContain('"interviewing"')
+  })
+
+  it('huntgry_get_job is one read from one snapshot', async () => {
+    const before = d.calls.length
+    await call('huntgry_get_job', { jobId: 'url:1' })
+    expect(d.calls.slice(before)).toEqual(['board.snapshot'])
+    // With one read left in the budget, it still answers.
+    for (let i = 0; i < 29; i++) await d.gateway.localJobs({ id: 'claude-mcp', name: 'Claude (MCP)' }).catch(() => null)
+    d.now.value += 61_000
+    for (let i = 0; i < 29; i++) await call('huntgry_queue')
+    const last = await call('huntgry_get_job', { jobId: 'url:1' })
+    expect(last.isError).toBeFalsy()
+  })
+
+  it('a desktop-valid saved job id longer than 64 characters round-trips through list, get, status and open', async () => {
+    const long = `url:${'a'.repeat(150)}`
+    d.jobs.push(job(long, { title: 'Long Id Engineer', company: 'Zeta' }))
+    const listed = ((await call('huntgry_list_jobs', { query: 'Long Id' })).structuredContent as { jobs: { id: string }[] }).jobs.map((j) => j.id)
+    expect(listed).toEqual([long])
+    expect((await call('huntgry_get_job', { jobId: long })).isError).toBeFalsy()
+    expect(text(await call('huntgry_set_job_status', { jobId: long, status: 'archived' }))).toBe('Moved Long Id Engineer · Zeta from To do to Archived.')
+    expect(text(await call('huntgry_open_job', { jobId: long }))).toBe('Opened Long Id Engineer · Zeta in Huntgry (its drawer on Jobs → Saved).')
+  })
+
+  it('a dismissed saved job with no application is not-started in Archived, and not-started restores it', async () => {
+    const before = ((await call('huntgry_get_job', { jobId: 'url:3' })).structuredContent as { board: { boardStatus: string; column: string } }).board
+    expect(before).toMatchObject({ boardStatus: 'not-started', column: 'archived' })
+    expect(text(await call('huntgry_set_job_status', { jobId: 'url:3', status: 'not-started' }))).toBe('Moved Designer · Gamma from Archived to To do.')
+  })
+
+  it('huntgry_open_job reports what the window did, answers a repeat without repeating it, and has its own cooldown', async () => {
+    d.openOutcome = 'pending'
+    expect(text(await call('huntgry_open_job', { jobId: 'indeed:2' }))).toBe('Huntgry is asking you to confirm leaving unsaved changes; Data Engineer · Beta opens (its drawer on Jobs → Saved) only if you confirm.')
+    const again = await call('huntgry_open_job', { jobId: 'indeed:2' })
+    expect(text(again)).toMatch(/\(Already asked a moment ago; not sent again\.\)$/)
+    expect(d.opened).toHaveLength(1)
+    const other = await call('huntgry_open_job', { jobId: 'url:1' })
+    expect(text(other)).toBe('One window change every 2 s. Wait a moment, then open the job again.')
+    d.now.value += 2_000
+    d.openOutcome = 'busy'
+    expect(text(await call('huntgry_open_job', { jobId: 'url:1' }))).toBe('Huntgry is showing a confirmation already, so nothing was opened. Answer it in the app, then ask again.')
+    d.now.value += 2_000
+    d.openOutcome = 'unconfirmed'
+    expect(text(await call('huntgry_open_job', { applicationId: OMEGA_APP }))).toBe('Asked Huntgry to open Product Designer · Omega (its card on the Board), but the window did not confirm it (is a workspace open?).')
+    // An unconfirmed request is sent again when repeated (it may not have arrived).
+    d.openOutcome = 'opened'
+    d.now.value += 2_000
+    expect(text(await call('huntgry_open_job', { applicationId: OMEGA_APP }))).toBe('Opened Product Designer · Omega in Huntgry (its card on the Board).')
+  })
+
+  it('opening does not spend the read budget', async () => {
+    for (let i = 0; i < 30; i++) await call('huntgry_queue')
+    expect(text(await call('huntgry_queue'))).toBe('At most 30 reads per minute.')
+    expect(text(await call('huntgry_open_job', { jobId: 'indeed:2' }))).toBe('Opened Data Engineer · Beta in Huntgry (its drawer on Jobs → Saved).')
+  })
+
+  it('a move whose Board read-back fails is still a done move, audited as ok', async () => {
+    const snapshot = d.services.board!.snapshot
+    let calls = 0
+    d.services.board!.snapshot = async (w) => {
+      // planned (1), re-checked after the write-ahead entry (2), read back after the write (3): fails.
+      if (++calls === 3) throw new Error('the workspace changed')
+      return snapshot(w)
+    }
+    const r = await call('huntgry_set_job_status', { jobId: 'url:1', status: 'applied' })
+    expect(r.isError).toBeFalsy()
+    expect(text(r)).toBe('Moved Backend Engineer · Acme from Ready to apply to Applied. (The move is saved; the Board could not be read back to show it.)')
+    expect(r.structuredContent).toMatchObject({ changed: true, refreshed: false, after: { boardStatus: 'applied', column: 'applied' } })
+    expect((await d.auditLines()).map((l) => (l.started ? 'started' : l.ok))).toEqual(['started', true])
   })
 })
 

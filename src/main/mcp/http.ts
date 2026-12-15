@@ -112,7 +112,7 @@ function readBody(req: IncomingMessage, max: number): Promise<string> {
   })
 }
 
-/** Requests handled at once; more are answered 503 (Claude Code sends one call at a time per session). */
+/** Requests handled at once, and backend calls still running (a hung-up client's included); more are answered 503. */
 export const MAX_ACTIVE_REQUESTS = 8
 /** Open sockets at once; Node drops further connections. */
 export const MAX_CONNECTIONS = 32
@@ -135,7 +135,7 @@ function tracked(backend: McpBackend, inFlight: Set<Promise<unknown>>): McpBacke
   }
   return {
     command: (name, args) => track(backend.command(name, args)),
-    job: (id) => track(backend.job(id)),
+    jobDetail: (id) => track(backend.jobDetail(id)),
     board: () => track(backend.board()),
     move: (target, status) => track(backend.move(target, status)),
     open: (target) => track(backend.open(target))
@@ -206,7 +206,9 @@ export function startMcpHttpServer(opts: McpHttpOptions): Promise<McpHttpServer>
 
   // Node checks the header and request deadlines on this interval: 1 s keeps the 10 s header deadline close to 10 s.
   const http: Server = createServer({ headersTimeout: 10_000, requestTimeout: 30_000, keepAliveTimeout: 5_000, connectionsCheckingInterval: 1_000 }, (req, res) => {
-    if (active >= MAX_ACTIVE_REQUESTS) {
+    // Backend work outlives a client that hung up (a closed socket does not cancel a tool): it keeps
+    // its slot until it settles, so the cap bounds the work, not only the open responses.
+    if (active >= MAX_ACTIVE_REQUESTS || inFlight.size >= MAX_ACTIVE_REQUESTS) {
       log('refused a request: too many at once')
       return refuse(res, 503, 'Too many requests at once. Try again in a moment.', { 'retry-after': '1' })
     }

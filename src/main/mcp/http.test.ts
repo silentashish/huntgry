@@ -295,3 +295,37 @@ describe('admission, budget and shutdown', () => {
     await client.close().catch(() => undefined)
   })
 })
+
+describe('backend budget (review round 2)', () => {
+  it('a caller that hung up keeps its slot until its backend work settles', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const slow = await startMcpHttpServer({
+      backend: { ...d.backend, command: async (name, args) => (await gate, d.backend.command(name, args)) },
+      token: () => token,
+      port: 0,
+      version: 'test',
+      log: () => undefined
+    })
+    const post = (i: number, abort = false) =>
+      new Promise<number>((resolve) => {
+        const body = JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'huntgry_queue', arguments: {} } })
+        const req = request({ host: '127.0.0.1', port: slow.port, method: 'POST', path: '/mcp', agent: false, headers: { host: `127.0.0.1:${slow.port}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token}`, 'mcp-protocol-version': '2025-06-18' } }, (res) => {
+          res.resume()
+          res.on('end', () => resolve(res.statusCode ?? 0))
+        })
+        req.on('error', () => resolve(-1))
+        req.end(body)
+        // Hang up once the call has reached the backend.
+        if (abort) setTimeout(() => req.destroy(), 80)
+      })
+    const hungUp = Array.from({ length: MAX_ACTIVE_REQUESTS }, (_, i) => post(i, true))
+    expect(await Promise.all(hungUp)).toEqual(Array(MAX_ACTIVE_REQUESTS).fill(-1))
+    // Every response is gone, but the backend work is still running: no new call is admitted.
+    expect(await post(99)).toBe(503)
+    release()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(await post(100)).toBe(200)
+    await slow.close()
+  })
+})
