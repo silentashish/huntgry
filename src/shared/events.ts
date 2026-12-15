@@ -8,6 +8,7 @@ import type { ApplicationsEvents } from './applications-types'
 import type { ApplyEvents } from './apply-types'
 import type { AutomationEvents } from './automation-types'
 import type { BrowserEvents } from './browser-types'
+import type { McpEvents } from './mcp-types'
 import type { PipelineEvents } from './pipeline-types'
 import type { QueueEvents } from './queue-types'
 import type { RemoteEvents } from './remote-types'
@@ -22,7 +23,8 @@ export interface HuntgryEvents
     ApplyEvents,
     PipelineEvents,
     AutomationEvents,
-    RemoteEvents {}
+    RemoteEvents,
+    McpEvents {}
 
 export type EventChannel = keyof HuntgryEvents
 
@@ -40,7 +42,8 @@ export const EVENT_CHANNELS: readonly EventChannel[] = [
   'pipeline:finished',
   'automation:changed',
   'automation:step',
-  'remote:state'
+  'remote:state',
+  'mcp:open-job'
 ]
 
 /** Subscribe to a main-process event. Returns the unsubscribe function. */

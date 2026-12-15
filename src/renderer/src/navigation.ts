@@ -1,4 +1,5 @@
 import type { BoardColumnId } from '@shared/board'
+import type { OpenTarget } from '@shared/mcp-types'
 import type { AgentId, JobSourceTag } from '@shared/runner-types'
 import { createContext, useContext } from 'react'
 
@@ -206,4 +207,15 @@ export function useNavigation(): Navigation {
   const nav = useContext(NavigationContext)
   if (!nav) throw new Error('useNavigation must be used inside the app shell.')
   return nav
+}
+
+/**
+ * Where Claude's `huntgry_open_job` (#193) may take the window: a saved job's drawer on Jobs → Saved, or an
+ * application's card on the Board. Anything else in the event is ignored: this is not a general navigation channel.
+ */
+export function openJobLocation(target: unknown): Location | null {
+  const t = (typeof target === 'object' && target !== null ? target : {}) as Partial<Record<keyof OpenTarget | 'jobId' | 'applicationId', unknown>>
+  if (t.page === 'board' && typeof t.applicationId === 'string' && t.applicationId) return locationOf('board', { applicationId: t.applicationId })
+  if (t.page === 'jobs' && typeof t.jobId === 'string' && t.jobId) return locationOf('jobs', { tab: 'saved', openId: t.jobId })
+  return null
 }

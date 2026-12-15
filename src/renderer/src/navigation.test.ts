@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { tailorPrefillFor, type Job } from '@shared/jobs-types'
-import { DEFAULT_LOCATION, FULL_BLEED, locationOf, NAV_GROUPS, PAGE_LABEL, PAGES, paramsFor, redirect, WIDE, type Location } from './navigation'
+import { DEFAULT_LOCATION, FULL_BLEED, locationOf, NAV_GROUPS, PAGE_LABEL, PAGES, paramsFor, redirect, WIDE, type Location, openJobLocation } from './navigation'
 
 describe('navigation', () => {
   it('starts on the dashboard and lists every page once', () => {
@@ -117,5 +117,18 @@ describe('navigation', () => {
     const loc = locationOf('browser', { url: 'https://jobs.example.com/1' })
     expect(paramsFor(loc, 'browser')?.url).toBe('https://jobs.example.com/1')
     expect(locationOf('browser')).toEqual({ page: 'browser', params: undefined })
+  })
+})
+
+describe('openJobLocation (#193, huntgry_open_job)', () => {
+  it('maps the two allowed shapes to the Saved drawer or the Board card', () => {
+    expect(openJobLocation({ page: 'jobs', jobId: 'url:1' })).toEqual(locationOf('jobs', { tab: 'saved', openId: 'url:1' }))
+    expect(openJobLocation({ page: 'board', applicationId: 'eng/acme/1' })).toEqual(locationOf('board', { applicationId: 'eng/acme/1' }))
+  })
+
+  it('is not a general navigation channel: anything else is ignored', () => {
+    for (const bad of [null, 'jobs', {}, { page: 'settings' }, { page: 'tailor', jobId: 'url:1' }, { page: 'jobs' }, { page: 'jobs', jobId: '' }, { page: 'board', jobId: 'url:1' }, { page: 'browser', url: 'https://evil.example.com' }]) {
+      expect(openJobLocation(bad), JSON.stringify(bad)).toBeNull()
+    }
   })
 })

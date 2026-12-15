@@ -7,11 +7,13 @@ import {
   NavigationContext,
   WIDE,
   locationOf,
+  openJobLocation,
   redirect,
   type Location,
   type NavPage,
   type Navigation
 } from '../../navigation'
+import { api } from '../../api'
 import { useThemePreference } from '../../theme'
 import { CommandPalette, MOD_LABEL } from '../palette/CommandPalette'
 import { ConfirmModal } from '../profile/ConfirmModal'
@@ -73,6 +75,16 @@ export function AppLayout({ workspacePath, initialLocation, profile = null, onSw
       setLeaveGuard
     }),
     [location, guarded, setLeaveGuard]
+  )
+
+  // Claude's huntgry_open_job (#193): one saved job's drawer or one application's Board card, nothing else.
+  useEffect(
+    () =>
+      api.on('mcp:open-job', (target) => {
+        const next = openJobLocation(target)
+        if (next) guarded(() => setLocation(next))
+      }),
+    [guarded]
   )
 
   // ⌘K / Ctrl+K opens (or closes) the palette on every page; ⌘⇧L switches the theme. Keys typed inside

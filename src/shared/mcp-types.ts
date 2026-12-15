@@ -38,6 +38,17 @@ export interface McpApi {
   copyCommand(): Promise<void>
 }
 
+/**
+ * What Claude (`huntgry_open_job`) may show in the window: one saved job's drawer on Jobs → Saved, or one
+ * application's card on the Board. Nothing else is reachable through it.
+ */
+export type OpenTarget = { page: 'jobs'; jobId: string } | { page: 'board'; applicationId: string }
+
+export interface McpEvents {
+  /** Main → renderer (#193): open this job; the renderer accepts only these two shapes. */
+  'mcp:open-job': OpenTarget
+}
+
 export const MCP_CHANNELS = {
   state: 'mcp:get-state',
   setEnabled: 'mcp:set-enabled',
