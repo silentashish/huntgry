@@ -78,7 +78,10 @@ test.describe('Claude (MCP)', () => {
 
     await settings.mcpButton('Add to Claude Code').click()
     await expect(settings.mcpCard.getByText(/Added "huntgry" to Claude Code/)).toBeVisible()
-    const mcpCalls = (await fakes.invocations()).filter((i) => i.mode === 'mcp')
+    // The capability check (`add-json --help`) comes first; the rest are the registration itself.
+    const allMcp = (await fakes.invocations()).filter((i) => i.mode === 'mcp')
+    expect(allMcp[0].args).toEqual(['mcp', 'add-json', '--help'])
+    const mcpCalls = allMcp.filter((c) => !c.args!.includes('--help'))
     // Looked up first (no foreign "huntgry" is touched), tried as huntgry-pending, then registered as huntgry,
     // each through `add-json … -` with the JSON on stdin: the token is never a process argument.
     expect(mcpCalls.map((c) => `${c.args![1]} ${c.args![1] === 'add-json' ? c.args![4] : c.args![c.args!.length - 1]}`)).toEqual(['get huntgry', 'get huntgry-pending', 'add-json huntgry-pending', 'add-json huntgry', 'remove huntgry-pending'])

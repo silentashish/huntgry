@@ -99,6 +99,12 @@ if (agent === 'claude' && args[0] === 'auth' && args[1] === 'status') {
 // `claude mcp get|add|add-json|remove …` (Settings → Claude (MCP), #193): recorded, and kept in a registry under
 // $FAKE_AGENT_HOME (never a real Claude config). Output and failures follow the real CLI's wording.
 if (agent === 'claude' && args[0] === 'mcp') {
+  // `add-json --help`: the capability Huntgry checks first (this CLI reads the JSON from stdin).
+  if (args[1] === 'add-json' && args.includes('--help')) {
+    mark({ mode: 'mcp', args })
+    process.stdout.write('Usage: claude mcp add-json [options] <name> <json>\n\nAdd an MCP server (stdio, SSE, HTTP, or WebSocket) with a JSON string, or - to\nread it from stdin\n')
+    process.exit(0)
+  }
   // `add-json <name> -` reads the server's JSON from stdin, like the real CLI.
   let input = ''
   if (args[1] === 'add-json' && args[args.length - 1] === '-') {

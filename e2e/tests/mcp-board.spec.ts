@@ -8,6 +8,7 @@ import { expect, test, type Preparer } from '../fixtures/app'
 import { fakeAgents, installFakeAgents } from '../fixtures/fake-agent'
 import { BoardPage } from '../pages/board'
 import { JobsPage } from '../pages/jobs'
+import { ProfileEditor } from '../pages/profile-editor'
 import { SettingsPage } from '../pages/settings'
 import { Shell } from '../pages/shell'
 
@@ -60,7 +61,7 @@ test.describe('Claude and the Board', () => {
     await expect(settings.mcpCard.getByText('Listening', { exact: true })).toBeVisible()
     await settings.mcpButton('Add to Claude Code').click()
     await expect(settings.mcpCard.getByText(/Added "huntgry"/)).toBeVisible()
-    const add = (await fakeAgents(app).invocations()).filter((i) => i.mode === 'mcp' && i.args![1] === 'add-json').at(-1)!
+    const add = (await fakeAgents(app).invocations()).filter((i) => i.mode === 'mcp' && i.args![1] === 'add-json' && !!i.input).at(-1)!
     const token = (JSON.parse(add.input!) as { headers: { Authorization: string } }).headers.Authorization.slice('Bearer '.length)
     const client = new Client({ name: 'e2e', version: '1' })
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }))
@@ -121,11 +122,33 @@ test.describe('Claude and the Board', () => {
       await app.window.keyboard.press('Escape')
       await expect(jobsPage.drawer).toBeHidden()
 
+      // Window actions have their own cooldown (one every 2 s).
+      await app.window.waitForTimeout(2_100)
       const openApp = await client.callTool({ name: 'huntgry_open_job', arguments: { applicationId: ACME } })
       expect(text(openApp)).toBe('Opened Senior Software Engineer · Acme in Huntgry (its card on the Board).')
       await expect(boardPage.heading).toBeVisible()
       await expect(boardPage.drawer).toBeVisible()
       await expect(boardPage.drawer.getByRole('heading', { level: 2 })).toContainText('acme', { ignoreCase: true })
+
+      // Unsaved work: the owner is asked first, and cancelling keeps them where they are.
+      await boardPage.closeDrawer()
+      await shell.goTo('profile')
+      const editor = new ProfileEditor(app.window)
+      await expect(editor.savedBadge).toBeVisible()
+      await editor.field('Full name').fill('Alex Rivera-Unsaved')
+      await app.window.waitForTimeout(2_100)
+      const asked = await client.callTool({ name: 'huntgry_open_job', arguments: { jobId: 'hiring.cafe:demo-1' } })
+      expect(text(asked)).toBe('Huntgry is asking you to confirm leaving unsaved changes; Staff Backend Engineer · Initech opens (its drawer on Jobs → Saved) only if you confirm.')
+      await expect(editor.leaveDialog).toBeVisible()
+      // While that prompt shows, another request does not replace it.
+      await app.window.waitForTimeout(2_100)
+      const busy = await client.callTool({ name: 'huntgry_open_job', arguments: { applicationId: ACME } })
+      expect(text(busy)).toBe('Huntgry is showing a confirmation already, so nothing was opened. Answer it in the app, then ask again.')
+      await expect(editor.leaveDialog).toContainText('Leaving the page throws it away')
+      await editor.leaveDialog.getByRole('button', { name: 'Keep editing' }).click()
+      await expect(editor.leaveDialog).toBeHidden()
+      await shell.expectActive('profile')
+      await expect(editor.field('Full name')).toHaveValue('Alex Rivera-Unsaved')
     } finally {
       await client.close()
     }
