@@ -79,14 +79,17 @@ test.describe('Claude (MCP)', () => {
     await settings.mcpButton('Add to Claude Code').click()
     await expect(settings.mcpCard.getByText(/Added "huntgry" to Claude Code/)).toBeVisible()
     const mcpCalls = (await fakes.invocations()).filter((i) => i.mode === 'mcp')
-    // Looked up first (no foreign "huntgry" is touched), tried as huntgry-pending, then registered as huntgry.
-    expect(mcpCalls.map((c) => `${c.args![1]} ${c.args![1] === 'add' ? c.args![6] : c.args![c.args!.length - 1]}`)).toEqual(['get huntgry', 'get huntgry-pending', 'add huntgry-pending', 'add huntgry', 'remove huntgry-pending'])
+    // Looked up first (no foreign "huntgry" is touched), tried as huntgry-pending, then registered as huntgry,
+    // each through `add-json … -` with the JSON on stdin: the token is never a process argument.
+    expect(mcpCalls.map((c) => `${c.args![1]} ${c.args![1] === 'add-json' ? c.args![4] : c.args![c.args!.length - 1]}`)).toEqual(['get huntgry', 'get huntgry-pending', 'add-json huntgry-pending', 'add-json huntgry', 'remove huntgry-pending'])
     expect(await fakes.mcpRegistry()).toEqual({ huntgry: url() })
-    const add = mcpCalls.filter((c) => c.args![1] === 'add').at(-1)!.args!
-    expect(add.slice(0, 8)).toEqual(['mcp', 'add', '--transport', 'http', '--scope', 'user', 'huntgry', url()])
-    expect(add[8]).toBe('--header')
-    const token = /^Authorization: Bearer ([A-Za-z0-9_-]{43})$/.exec(add[9])?.[1]
+    const add = mcpCalls.filter((c) => c.args![1] === 'add-json').at(-1)!
+    expect(add.args).toEqual(['mcp', 'add-json', '--scope', 'user', 'huntgry', '-'])
+    const registered = JSON.parse(add.input!) as { type: string; url: string; headers: { Authorization: string } }
+    expect(registered).toMatchObject({ type: 'http', url: url() })
+    const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(registered.headers.Authorization)?.[1]
     expect(token).toBeTruthy()
+    expect(mcpCalls.flatMap((c) => c.args!).join(' ')).not.toContain(token!)
     // The page never got the token.
     expect(await app.window.content()).not.toContain(token!)
 
@@ -114,7 +117,7 @@ test.describe('Claude (MCP)', () => {
     expect(await post({ authorization: `Bearer ${token}` })).toBe(401)
 
     // Re-added with the new token, it works again.
-    const latestToken = async () => /Bearer (\S+)$/.exec((await fakes.invocations()).filter((i) => i.mode === 'mcp' && i.args![1] === 'add').at(-1)!.args![9])![1]
+    const latestToken = async () => (JSON.parse((await fakes.invocations()).filter((i) => i.mode === 'mcp' && i.args![1] === 'add-json').at(-1)!.input!) as { headers: { Authorization: string } }).headers.Authorization.slice('Bearer '.length)
     await settings.mcpButton('Add to Claude Code').click()
     await expect(settings.mcpCard.getByText(/Added "huntgry" to Claude Code/)).toBeVisible()
     const second = await latestToken()

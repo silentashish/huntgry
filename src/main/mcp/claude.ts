@@ -6,23 +6,38 @@ import { mcpUrl } from './http'
  * nothing in the arguments is interpreted). Huntgry's own earlier registration is replaced (so
  * "Add to Claude Code" also works after the token was regenerated), a foreign one never is (see
  * `addToClaudeCode`). Nothing here puts the token into a message: output and errors are
- * scrubbed before anyone sees them. The CLI takes the header only as an argument, so the token
- * is in the `claude` child's argument list while it runs (see the security model).
+ * scrubbed before anyone sees them. The button registers through `claude mcp add-json … -` with
+ * the JSON on stdin, so the token is not in the child's argument list; only the copyable
+ * command (the fallback) carries it as an argument (see the security model).
  * Electron-free; the runner is injected (the app passes `execFile`, tests a fake).
  */
 
 export const MCP_SERVER_NAME = 'huntgry'
 
-export type Exec = (file: string, args: readonly string[]) => Promise<{ stdout: string; stderr: string }>
+/** Runs `file` with `args` (no shell), `input` written to its stdin when given. */
+export type Exec = (file: string, args: readonly string[], input?: string) => Promise<{ stdout: string; stderr: string }>
 
 export interface AddOutcome {
   ok: boolean
   message: string
 }
 
-/** The arguments after `claude` for `mcp add` (token in the header value only). */
+/** The arguments after `claude` for `mcp add` (token in the header value): the copyable command only. */
 export function addArgs(port: number, token: string, name = MCP_SERVER_NAME): string[] {
   return ['mcp', 'add', '--transport', 'http', '--scope', 'user', name, mcpUrl(port), '--header', `Authorization: Bearer ${token}`]
+}
+
+/**
+ * What "Add to Claude Code" runs: `claude mcp add-json --scope user <name> -`, the server's JSON
+ * (with the token) on stdin, so the token is never in the child's argument list (`ps`). The CLI
+ * refuses stdin inside a Claude Code session; the app's child has those variables removed.
+ */
+export function addJsonArgs(name: string = MCP_SERVER_NAME): string[] {
+  return ['mcp', 'add-json', '--scope', 'user', name, '-']
+}
+
+export function addJsonInput(port: number, token: string): string {
+  return JSON.stringify({ type: 'http', url: mcpUrl(port), headers: { Authorization: `Bearer ${token}` } })
 }
 
 export function removeArgs(name: string = MCP_SERVER_NAME): string[] {
@@ -134,7 +149,7 @@ export async function addToClaudeCode(exec: Exec, claude: string | null, port: n
     }
   }
   try {
-    await exec(claude, addArgs(port, token, PENDING_NAME))
+    await exec(claude, addJsonArgs(PENDING_NAME), addJsonInput(port, token))
   } catch (err) {
     return { ok: false, message: `Claude Code could not add Huntgry: ${failure(err, token)}. Nothing was changed. ${COPY}` }
   }
@@ -146,7 +161,7 @@ export async function addToClaudeCode(exec: Exec, claude: string | null, port: n
     }
   }
   try {
-    await exec(claude, addArgs(port, token))
+    await exec(claude, addJsonArgs(), addJsonInput(port, token))
   } catch (err) {
     return { ok: false, message: `Claude Code could not add Huntgry as "${MCP_SERVER_NAME}": ${failure(err, token)}. It is registered and working as "${PENDING_NAME}" instead.` }
   }

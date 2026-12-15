@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PENDING_NAME, addArgs, addCommand, addToClaudeCode, getArgs, isOurs, maskedAddCommand, parseRegistration, removeArgs, scrub, type Exec } from './claude'
+import { PENDING_NAME, addArgs, addCommand, addJsonArgs, addJsonInput, addToClaudeCode, getArgs, isOurs, maskedAddCommand, parseRegistration, removeArgs, scrub, type Exec } from './claude'
 
 /**
  * "Add to Claude Code" (#193): the exact `claude mcp` arguments, no shell, no token in any
@@ -14,9 +14,11 @@ function fakeClaude(initial: Record<string, { scope: string; url: string }> = {}
   const registry = new Map(Object.entries(initial))
   const calls: string[][] = []
   const fail = (stderr: string) => Promise.reject(Object.assign(new Error('Command failed'), { stderr }))
-  const exec: Exec = async (_file, args) => {
+  const inputs: string[] = []
+  const exec: Exec = async (_file, args, input) => {
     calls.push([...args])
-    const name = args[args.length - 1]
+    if (input !== undefined && input !== '') inputs.push(input)
+    const name = args[1] === 'add-json' ? args[4] : args[args.length - 1]
     if (args[1] === 'get') {
       const r = registry.get(name)
       if (!r) return fail(`No MCP server found with name: ${name}`)
@@ -26,14 +28,16 @@ function fakeClaude(initial: Record<string, { scope: string; url: string }> = {}
       if (!registry.delete(name)) return fail(`No MCP server found with name: ${name}`)
       return { stdout: 'Removed', stderr: '' }
     }
-    const added = args[6]
+    expect(args[1]).toBe('add-json')
+    expect(args[5]).toBe('-')
+    const added = name
     const why = failAdd(added)
     if (why) return fail(why)
     if (registry.has(added)) return fail(`MCP server ${added} already exists in user config`)
-    registry.set(added, { scope: 'User config (available in all your projects)', url: args[7] })
+    registry.set(added, { scope: 'User config (available in all your projects)', url: (JSON.parse(input!) as { url: string }).url })
     return { stdout: 'Added', stderr: '' }
   }
-  return { exec, registry, calls }
+  return { exec, registry, calls, inputs }
 }
 
 const userScope = 'User config (available in all your projects)'
@@ -43,6 +47,8 @@ describe('claude mcp arguments', () => {
     expect(addArgs(39193, TOKEN)).toEqual(['mcp', 'add', '--transport', 'http', '--scope', 'user', 'huntgry', OURS, '--header', `Authorization: Bearer ${TOKEN}`])
     expect(removeArgs()).toEqual(['mcp', 'remove', '--scope', 'user', 'huntgry'])
     expect(getArgs()).toEqual(['mcp', 'get', 'huntgry'])
+    expect(addJsonArgs()).toEqual(['mcp', 'add-json', '--scope', 'user', 'huntgry', '-'])
+    expect(JSON.parse(addJsonInput(39193, TOKEN))).toEqual({ type: 'http', url: OURS, headers: { Authorization: `Bearer ${TOKEN}` } })
   })
 
   it('quotes the header for a shell and masks the token for the card', () => {
@@ -67,7 +73,10 @@ describe('addToClaudeCode', () => {
     expect(outcome.ok).toBe(true)
     expect(outcome.message).toContain('Added "huntgry" to Claude Code')
     expect([...c.registry.keys()]).toEqual(['huntgry'])
-    expect(c.calls.map((a) => `${a[1]} ${a[a[1] === 'add' ? 6 : a.length - 1]}`)).toEqual(['get huntgry', `get ${PENDING_NAME}`, `add ${PENDING_NAME}`, 'add huntgry', `remove ${PENDING_NAME}`])
+    expect(c.calls.map((a) => `${a[1]} ${a[a[1] === 'add-json' ? 4 : a.length - 1]}`)).toEqual(['get huntgry', `get ${PENDING_NAME}`, `add-json ${PENDING_NAME}`, 'add-json huntgry', `remove ${PENDING_NAME}`])
+    // The token travels on stdin only, never in an argument.
+    expect(c.calls.flat().join(' ')).not.toContain(TOKEN)
+    expect(c.inputs.every((i) => i.includes(`Bearer ${TOKEN}`))).toBe(true)
   })
 
   it('replaces its own earlier registration (a regenerated token)', async () => {

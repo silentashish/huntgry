@@ -50,6 +50,8 @@ export interface FakeAgentInvocation {
   /** Epoch ms. */
   at: number
   mode?: 'version' | 'auth' | 'mcp' | 'run' | 'oneshot'
+  /** `mcp add-json … -` only: what it read from stdin (the server's JSON, token included). */
+  input?: string
   /** `run`, `oneshot` and `mcp`. */
   args?: string[]
   /** `oneshot` only: the prompt it was given (stdin, or agy's `--print=` value). */

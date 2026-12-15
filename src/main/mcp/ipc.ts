@@ -1,7 +1,6 @@
 import { app, clipboard, ipcMain, safeStorage } from 'electron'
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
-import { promisify } from 'node:util'
 import { MCP_CHANNELS, type McpAddResult, type McpApi, type McpState } from '@shared/mcp-types'
 import { claudeConfigDirFor, findClaude } from '../cli/env'
 import { settingsFile } from '../current-workspace'
@@ -130,11 +129,15 @@ function claudeEnv(): NodeJS.ProcessEnv {
   return env
 }
 
-const run = promisify(execFile)
-const exec: Exec = async (file, args) => {
-  const { stdout, stderr } = await run(file, [...args], { env: claudeEnv(), timeout: 30_000, maxBuffer: 1 << 20 })
-  return { stdout: String(stdout), stderr: String(stderr) }
-}
+const exec: Exec = (file, args, input) =>
+  new Promise((resolve, reject) => {
+    const child = execFile(file, [...args], { env: claudeEnv(), timeout: 30_000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+      if (err) reject(Object.assign(err, { stdout: String(stdout), stderr: String(stderr) }))
+      else resolve({ stdout: String(stdout), stderr: String(stderr) })
+    })
+    // The registration's JSON (with the token) goes to stdin, never into the argument list.
+    child.stdin?.end(input ?? '')
+  })
 
 const api: McpApi = {
   state: currentState,
