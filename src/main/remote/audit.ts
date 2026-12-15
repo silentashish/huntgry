@@ -30,7 +30,8 @@ export interface AuditStart {
   ts: string
   id: string
   deviceId: string
-  seq: number
+  /** Absent for a local caller (#193, Claude through MCP): it has no envelope counter. */
+  seq?: number
   name: string
   /** `envelopeDigest` of the command, so a redelivery can be told from a reused id. */
   digest?: string

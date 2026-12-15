@@ -294,7 +294,7 @@ export function RemoteCard() {
                       <Table.Thead>
                         <Table.Tr>
                           <Table.Th>Time</Table.Th>
-                          <Table.Th>Phone</Table.Th>
+                          <Table.Th>From</Table.Th>
                           <Table.Th>Command</Table.Th>
                           <Table.Th>Outcome</Table.Th>
                         </Table.Tr>

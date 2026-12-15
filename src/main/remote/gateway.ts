@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
 import type { Job } from '@shared/jobs-types'
@@ -13,6 +13,7 @@ import {
   requireCommandEnvelope,
   requireFileChunk,
   requireFresh,
+  requireCommand,
   requireNextSeq,
   requireRemoteJob,
   requireWorkspace,
@@ -179,6 +180,45 @@ const REVIEW_COMMANDS: readonly RemoteCommandName[] = ['review.list', 'review.ge
 const PIPELINE_COMMANDS: readonly RemoteCommandName[] = ['pipeline.start', 'pipeline.pause', 'pipeline.resume', 'pipeline.stop']
 const UNSUPPORTED = 'Pipelines and reviews are not available on this Mac yet. Update Huntgry.'
 
+/**
+ * A caller on this Mac that is not a paired phone (#193: Claude through the local MCP server).
+ * It reaches the same dispatch, validators, rate limits and audit log as a phone, keyed by `id`
+ * (the audit's `deviceId`), but only for `LOCAL_COMMANDS`.
+ */
+export interface LocalCaller {
+  /** Written to the audit log as `deviceId`; never a phone's id (phones get UUIDs). */
+  id: string
+  /** What Settings → Remote control's audit log shows for it. */
+  name: string
+}
+
+/** Claude through the local MCP server (#193). */
+export const MCP_CALLER: LocalCaller = { id: 'claude-mcp', name: 'Claude (MCP)' }
+
+/**
+ * What a local caller may run: reads, adding a job by URL, enqueueing tailoring runs, pausing
+ * the queue and replying to a run. Never a review decision (approve, re-run, discard, reject),
+ * the unattended pipeline, cancelling or retrying queue items, stopping runs, files or
+ * notification settings: human decisions stay in the app and on the phone.
+ */
+export const LOCAL_COMMANDS = [
+  'status.get',
+  'queue.get',
+  'queue.setPaused',
+  'queue.enqueue',
+  'jobs.list',
+  'jobs.addUrl',
+  'runs.list',
+  'run.get',
+  'run.reply',
+  'review.list',
+  'review.get'
+] as const satisfies readonly RemoteCommandName[]
+export type LocalCommandName = (typeof LOCAL_COMMANDS)[number]
+
+const NO_WORKSPACE = 'No workspace is open in Huntgry. Open one in the app first.'
+const NOT_LOCAL = 'This command is not available here. Use the Huntgry app or your phone.'
+
 /** Revisions remembered per device (a phone looks at a few results, not hundreds). */
 const SERVED_PER_DEVICE = 64
 const NOT_SERVED = 'This phone was not shown this version of the result. Open it again.'
@@ -280,6 +320,19 @@ export class SimulatedCrash extends Error {
     super(`simulated crash at ${step}`)
     this.name = 'SimulatedCrash'
   }
+}
+
+/** Whoever sent a command: a paired phone's record, or a local caller (`sid` = `local`). */
+type Caller = Pick<DeviceRecord, 'id' | 'sid'>
+
+/**
+ * A local caller's error: a `ProtocolError` as it is; a desktop validator's or service's own
+ * message ("Invalid job id.", "Select at most 100 jobs at a time.") as the app shows it, minus
+ * any path (`safeText`, like `desktopCall`); anything without a message, the generic one.
+ */
+function localError(err: unknown): EnvelopeError {
+  if (err instanceof ProtocolError || !(err instanceof Error)) return errorOf(err)
+  return { code: 'failed', message: safeText(err.message) || errorOf(err).message }
 }
 
 const rateLimited = (message: string): never => {
@@ -508,6 +561,74 @@ export class Gateway {
     await durable(audit.finish({ id: ref, deviceId: device.id, sid: device.sid, name: 'unknown', ok: false, error, ts: new Date(this.now()).toISOString() }))
   }
 
+  /**
+   * One command from a caller on this Mac (#193, the local MCP server): the package guard
+   * (`requireCommand`) on its name and arguments, `LOCAL_COMMANDS` only, the rate limits a
+   * phone gets (keyed by the caller), then the same dispatch (`requireRunId`, `requireItemId`,
+   * `requireEnqueueInput`, `assertPublicUrl`, `MAX_TEXT`) on the open workspace. A write gets
+   * the write-ahead audit entry before it runs and its outcome after, under the caller's id;
+   * a refused or failed command is audited too. Successful reads are not (Claude reads often;
+   * the 200-row view in Settings would hide the phone's commands). Resolves to the projected
+   * body; rejects with a `ProtocolError` carrying the message the app shows.
+   */
+  async local(caller: LocalCaller, name: string, args?: unknown): Promise<unknown> {
+    const id = `local-${randomUUID()}`
+    const at = new Date(this.now()).toISOString()
+    const shown = name.slice(0, 64)
+    let audit: AuditLog | null = null
+    let started = false
+    try {
+      const workspace = await this.localWorkspace()
+      audit = await durable(this.auditFor(workspace.path))
+      if (!(LOCAL_COMMANDS as readonly string[]).includes(name)) throw new ProtocolError('denied', NOT_LOCAL)
+      const command = requireCommand(name, args)
+      if (REVIEW_COMMANDS.includes(command.name) && !this.services.review) throw new ProtocolError('unsupported', UNSUPPORTED)
+      this.checkRate(caller.id, command)
+      const who: Caller = { id: caller.id, sid: 'local' }
+      if (isReadCommand(command.name)) return await this.execute(who, command, workspace)
+      await durable(audit.start({ id, deviceId: caller.id, sid: 'local', name: command.name, ts: at }))
+      started = true
+      await this.requireSameWorkspace(workspace)
+      const body = await this.execute(who, command, workspace)
+      await durable(audit.finish({ id, deviceId: caller.id, sid: 'local', name: command.name, ok: true, result: body }))
+      return body
+    } catch (err) {
+      if (err instanceof DurabilityError) throw new ProtocolError('failed', 'Huntgry could not write its audit log, so the command was not run.')
+      const error = localError(err)
+      if (!(err instanceof ProtocolError)) console.error(`[remote] ${shown} from ${caller.name} failed:`, err)
+      if (audit) {
+        await audit.finish({ id, deviceId: caller.id, sid: 'local', name: shown, ok: false, error, ...(started ? {} : { ts: at }) }).catch((e: unknown) => console.error('[remote] audit write failed:', e))
+      }
+      throw new ProtocolError(error.code, error.message)
+    }
+  }
+
+  /**
+   * The saved jobs of the open workspace, as the Jobs page lists them, for a local caller's
+   * job lookups (#193): a read, rate-limited like `jobs.list`.
+   */
+  async localJobs(caller: LocalCaller): Promise<Job[]> {
+    try {
+      const workspace = await this.localWorkspace()
+      this.checkRate(caller.id, { name: 'jobs.list', args: {} })
+      return await this.services.jobs.list(workspace.path)
+    } catch (err) {
+      const error = localError(err)
+      if (!(err instanceof ProtocolError)) console.error(`[remote] jobs from ${caller.name} failed:`, err)
+      throw new ProtocolError(error.code, error.message)
+    }
+  }
+
+  /** The open workspace for a local caller, or the reason there is none in words it can act on. */
+  private async localWorkspace(): Promise<WorkspaceIdentity> {
+    try {
+      return await this.services.workspace()
+    } catch (err) {
+      if (err instanceof ProtocolError) throw err
+      throw new ProtocolError('failed', NO_WORKSPACE)
+    }
+  }
+
   /** A redelivered id: finished → the stored result, started → interrupted. */
   private answerKnown(known: Known, envelope: Envelope, ack: string): GatewayReply {
     const re = envelope.id!
@@ -550,7 +671,7 @@ export class Gateway {
   }
 
   /** Dispatches an allow-listed, validated command onto the services (the `case` per command the ADR describes). */
-  private async execute(device: DeviceRecord, command: RemoteCommand, workspace: WorkspaceIdentity): Promise<unknown> {
+  private async execute(device: Caller, command: RemoteCommand, workspace: WorkspaceIdentity): Promise<unknown> {
     try {
       return await this.dispatch(device, command, workspace)
     } catch (err) {
@@ -560,7 +681,7 @@ export class Gateway {
   }
 
   /** Every service call gets `workspace.path` (checked against `Envelope.ws`), never the open workspace. */
-  private async dispatch(device: DeviceRecord, command: RemoteCommand, workspace: WorkspaceIdentity): Promise<unknown> {
+  private async dispatch(device: Caller, command: RemoteCommand, workspace: WorkspaceIdentity): Promise<unknown> {
     const s = this.services
     const ws = workspace.path
     switch (command.name) {
@@ -722,16 +843,16 @@ export class Gateway {
   /** Revisions served per device and pairing: kept for the gateway's life, so a reconnect does not forget them. */
   private served = new Map<string, Map<string, Served>>()
 
-  private servedKey(device: DeviceRecord): string {
+  private servedKey(device: Caller): string {
     return `${device.id}\u0000${device.sid}`
   }
 
-  private serve(device: DeviceRecord, detail: ReviewDetail): void {
+  private serve(device: Caller, detail: ReviewDetail): void {
     this.serveIds(device, detail.applicationId, detail.runId, detail.revision, detail.proposedReframings.map((p) => p.id))
   }
 
   /** Records what this device was shown under `revision`; ids listed in full by `review.get` or `review.reframings` add up. */
-  private serveIds(device: DeviceRecord, applicationId: string, runId: string, revision: string, ids: string[]): void {
+  private serveIds(device: Caller, applicationId: string, runId: string, revision: string, ids: string[]): void {
     const key = this.servedKey(device)
     const map = this.served.get(key) ?? new Map<string, Served>()
     const before = map.get(revision)
@@ -743,14 +864,14 @@ export class Gateway {
   }
 
   /** The detail this device was shown under `revision` (for this result), else `denied`. */
-  private servedFor(device: DeviceRecord, revision: string, same: (served: Served) => boolean): Served {
+  private servedFor(device: Caller, revision: string, same: (served: Served) => boolean): Served {
     const served = this.served.get(this.servedKey(device))?.get(revision)
     if (!served || !same(served)) throw new ProtocolError('denied', NOT_SERVED)
     return served
   }
 
   /** A decision's outcome: `stale` / `invalid` as the service said, else the new detail (served, so the phone can decide again). */
-  private decided(device: DeviceRecord, outcome: ReviewOutcome): ReviewDetail {
+  private decided(device: Caller, outcome: ReviewOutcome): ReviewDetail {
     if (!outcome.ok) throw new ProtocolError(outcome.error, outcome.message)
     const detail = projectReviewDetail(outcome.detail)
     this.serve(device, detail)
