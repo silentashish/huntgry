@@ -53,6 +53,9 @@ import { AuditLog, type Known } from './audit'
 import type { DeviceRecord, DeviceStore } from './devices'
 import { projectJob, projectJobsPage, projectPipeline, projectQueue, NO_RUN, projectReviewDetail, projectReviewReframings, projectReviewItem, projectReviewList, projectRun, projectRunPage, projectRunsPage, projectStatus, safeText } from './project'
 import type { WorkspaceIdentity } from './workspace'
+import { appOf, boardInfo, boardOf, cardFor, planMove, requireBoardStatus, type BoardInfo, type BoardSnapshot, type BoardStatus } from './board-view'
+import type { ApplicationStatus } from '@shared/applications-types'
+import type { OpenTarget } from '@shared/mcp-types'
 
 /**
  * The remote gateway (ADR-0001, "One command round trip", "Commit order on the desktop"):
@@ -131,6 +134,20 @@ export interface GatewayServices {
     reject?(workspace: string, input: RejectReframingInput, via: ReviewVia): Promise<ReviewOutcome>
     /** Results waiting for review whose run is done with them (the status count). */
     unreviewed(workspace: string): Promise<number>
+  }
+  /**
+   * The Board for local callers (#193, owner's added scope). `snapshot` loads what the Board page
+   * loads; the two writes are the Board's own moves (`moveFor`): an application's status through
+   * `updateTracking` (as `applications:update-tracking` does), a saved job's dismissed flag through
+   * `updateJob` (as `jobs:update` does). Each write tells open windows to reload the Board.
+   * `open` focuses the window and shows one job (Saved drawer) or application (Board card).
+   * Absent: the board commands answer `unsupported`.
+   */
+  board?: {
+    snapshot(workspace: string): Promise<BoardSnapshot>
+    setApplicationStatus(workspace: string, applicationId: string, status: ApplicationStatus): Promise<void>
+    setJobDismissed(workspace: string, jobId: string, dismissed: boolean): Promise<void>
+    open(target: OpenTarget): Promise<void>
   }
   /** Transcripts may be sent to phones (Settings, default on). */
   transcripts(): boolean
@@ -220,6 +237,10 @@ const NO_WORKSPACE = 'No workspace is open in Huntgry. Open one in the app first
 const NO_SUCH_JOB = 'No saved job has this id. List the jobs with huntgry_list_jobs.'
 const NOT_RUN_NO_AUDIT = 'Huntgry could not write its audit log, so the command was not run.'
 const OUTCOME_NOT_RECORDED = 'The command ran, but Huntgry could not record its outcome in the audit log. Check the app before you try again.'
+const NO_BOARD = 'The Board is not available on this Mac yet. Update Huntgry.'
+const NO_SUCH_APPLICATION = 'No application has this id. List them with huntgry_list_applications.'
+/** Board moves by a local caller (#193): at most 20 a minute. */
+const LOCAL_MOVES_PER_MINUTE = 20
 /** `jobs.addUrl` for a local caller (#193): one fetch at a time, at most 6 a minute. */
 const LOCAL_FETCH = { concurrent: 1, perMinute: 6 } as const
 const NOT_LOCAL = 'This command is not available here. Use the Huntgry app or your phone.'
@@ -329,6 +350,15 @@ export class SimulatedCrash extends Error {
 
 /** Whoever sent a command: a paired phone's record, or a local caller (`sid` = `local`). */
 type Caller = Pick<DeviceRecord, 'id' | 'sid'>
+
+/** `{ jobId }` or `{ applicationId }`, exactly one, each a bounded non-empty string. */
+function requireTarget(v: unknown): { jobId?: string; applicationId?: string } {
+  const t = (typeof v === 'object' && v !== null ? v : {}) as Record<string, unknown>
+  const jobId = typeof t.jobId === 'string' && t.jobId && t.jobId.length <= LIMITS.jobIdChars ? t.jobId : undefined
+  const applicationId = typeof t.applicationId === 'string' && t.applicationId && t.applicationId.length <= LIMITS.applicationIdChars ? t.applicationId : undefined
+  if ((jobId ? 1 : 0) + (applicationId ? 1 : 0) !== 1) throw new ProtocolError('invalid', 'Give a saved job id or an application id (one of them).')
+  return jobId ? { jobId } : { applicationId }
+}
 
 /**
  * A local caller's error: a `ProtocolError` as it is; a desktop validator's or service's own
@@ -676,6 +706,99 @@ export class Gateway {
       const job = (await this.services.jobs.list(workspace.path)).find((j) => j.id === jobId || j.aliases?.includes(jobId))
       if (!job) throw new ProtocolError('invalid', NO_SUCH_JOB)
       return job
+    })
+  }
+
+  private boardService(): NonNullable<GatewayServices['board']> {
+    if (!this.services.board) throw new ProtocolError('unsupported', NO_BOARD)
+    return this.services.board
+  }
+
+  /** The card of a target on the Board (archived cards of any age included), or the app's refusal. */
+  private async boardCard(workspace: WorkspaceIdentity, target: unknown) {
+    const t = requireTarget(target)
+    const snapshot = await this.boardService().snapshot(workspace.path)
+    const card = cardFor(boardOf(snapshot, true, new Date(this.now())), t)
+    if (!card) throw new ProtocolError('invalid', t.jobId ? NO_SUCH_JOB : NO_SUCH_APPLICATION)
+    return { snapshot, card }
+  }
+
+  /** What the Board page loads (#193): a local read, rate-limited and audited on refusal like the others. */
+  localBoard(caller: LocalCaller): Promise<BoardSnapshot> {
+    return this.localRead(caller, 'board.get', (workspace) => this.boardService().snapshot(workspace.path))
+  }
+
+  /**
+   * Moves a saved job or an application on the Board (#193): the Board's own `moveFor` on the
+   * card the Board shows, then the Board's own write (`updateTracking` / `updateJob`), with the
+   * write-ahead and outcome audit entries under the caller and at most 20 moves a minute. A move
+   * to where the card already is writes nothing (idempotent).
+   */
+  async localMove(caller: LocalCaller, target: unknown, status: unknown): Promise<{ before: BoardInfo; after: BoardInfo; changed: boolean }> {
+    const id = `local-${randomUUID()}`
+    const at = new Date(this.now()).toISOString()
+    let audit: AuditLog | null = null
+    let started = false
+    let executed = false
+    try {
+      const workspace = await this.localWorkspace()
+      audit = await durable(this.auditFor(workspace.path))
+      let to: BoardStatus
+      try {
+        to = requireBoardStatus(status)
+      } catch (err) {
+        throw new ProtocolError('invalid', (err as Error).message)
+      }
+      const { snapshot, card } = await this.boardCard(workspace, target)
+      const before = boardInfo(card, snapshot.signals, new Date(this.now()))
+      const plan = planMove(card, to)
+      if (plan.kind === 'refused') throw new ProtocolError('invalid', plan.message)
+      if (plan.kind === 'already') return { before, after: before, changed: false }
+      this.checkMoveRate(caller.id)
+      const detail = { ...(before.jobId ? { jobId: before.jobId } : {}), ...(before.applicationId ? { applicationId: before.applicationId } : {}), from: before.column, to: plan.to }
+      await durable(audit.start({ id, deviceId: caller.id, sid: 'local', name: 'board.move', ts: at, detail }))
+      started = true
+      await this.requireSameWorkspace(workspace)
+      const board = this.boardService()
+      const move = plan.move
+      if (move.kind === 'application') await desktopCall(() => board.setApplicationStatus(workspace.path, move.id, move.patch.status))
+      else await desktopCall(() => board.setJobDismissed(workspace.path, move.id, move.patch.dismissed))
+      executed = true
+      const fresh = await this.boardCard(workspace, before.jobId ? { jobId: before.jobId } : { applicationId: before.applicationId })
+      const after = boardInfo(fresh.card, fresh.snapshot.signals, new Date(this.now()))
+      await durable(audit.finish({ id, deviceId: caller.id, sid: 'local', name: 'board.move', ok: true, result: { from: before.column, to: after.column } }))
+      return { before, after, changed: true }
+    } catch (err) {
+      if (err instanceof DurabilityError) throw new ProtocolError('failed', executed ? OUTCOME_NOT_RECORDED : NOT_RUN_NO_AUDIT)
+      const error = localError(err)
+      if (!(err instanceof ProtocolError)) console.error(`[remote] board.move from ${caller.name} failed:`, err)
+      if (audit) await audit.finish({ id, deviceId: caller.id, sid: 'local', name: 'board.move', ok: false, error, ...(started ? {} : { ts: at }) }).catch((e: unknown) => console.error('[remote] audit write failed:', e))
+      throw new ProtocolError(error.code, error.message)
+    }
+  }
+
+  private moveStamps = new Map<string, number[]>()
+
+  private checkMoveRate(callerId: string): void {
+    const now = this.now()
+    const stamps = (this.moveStamps.get(callerId) ?? []).filter((t) => now - t < 60_000)
+    if (stamps.length >= LOCAL_MOVES_PER_MINUTE) rateLimited(`At most ${LOCAL_MOVES_PER_MINUTE} Board moves a minute.`)
+    stamps.push(now)
+    this.moveStamps.set(callerId, stamps)
+  }
+
+  /**
+   * Brings the Huntgry window forward with one job open (#193): its Board card when it has an
+   * application, else its drawer on Jobs → Saved. A local read (rate-limited, refusals audited);
+   * the window can be told nothing else.
+   */
+  localOpen(caller: LocalCaller, target: unknown): Promise<OpenTarget & { info: BoardInfo }> {
+    return this.localRead(caller, 'board.open', async (workspace) => {
+      const { snapshot, card } = await this.boardCard(workspace, target)
+      const app = appOf(card)
+      const open: OpenTarget = app ? { page: 'board', applicationId: app.id } : { page: 'jobs', jobId: card.job!.id }
+      await desktopCall(() => this.boardService().open(open))
+      return { ...open, info: boardInfo(card, snapshot.signals, new Date(this.now())) }
     })
   }
 

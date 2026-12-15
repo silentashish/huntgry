@@ -18,6 +18,7 @@ import { addByUrl, listJobs } from '../jobs/service'
 import { pipelineForRemote } from '../pipeline/ipc'
 import { invalidateUnreviewed, reviewForRemote } from '../review/ipc'
 import { queueForRemote } from '../queue/ipc'
+import { boardForRemote } from '../mcp/board-service'
 import { AuditLog } from './audit'
 import { CredentialStore, newOwnerSecret, relayRequest, type Cipher, type CredentialsRead, type RelayCredentials } from './credentials'
 import { DeviceStore } from './devices'
@@ -314,6 +315,7 @@ async function init(): Promise<void> {
     files: { resolve: resolveRemoteFile },
     pipeline: pipelineForRemote,
     review: reviewForRemote,
+    board: boardForRemote,
     transcripts: () => transcriptsOn,
     commandTtl: () => commandTtl
   }
