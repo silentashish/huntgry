@@ -199,7 +199,7 @@ function labelList(fields: readonly ApplyFieldView[], budget: number, note = fal
   let used = 0
   for (const f of fields) {
     const flags = flagsOf(f)
-    const part = `${f.label || '(no label)'}${flags ? ` (${flags})` : ''}${note ? ` — ${f.note}` : ''}`
+    const part = `${f.label || '(no label)'}${f.question ? ` [question ${f.question}]` : ''}${flags ? ` (${flags})` : ''}${note ? ` — ${f.note}` : ''}`
     if (used + part.length > budget) break
     parts.push(part)
     used += part.length + 2
@@ -711,7 +711,7 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
     {
       title: 'Answer an open question',
       description:
-        'Answers one open question huntgry_apply_status lists and fills it in the page, like answering it in the app’s Apply panel. For a choice, the value must be one of the listed options. A free-text answer you draft is typed into the page as a draft: tell the user to read it before submitting. Ask the user for anything personal (sponsorship, salary, demographics); never guess it. Never saved for later applications: saved answers change only in the app. Passwords, sign-in codes and id numbers are refused.',
+        'Answers one question huntgry_apply_status lists with a [question …] reference (an open one, or a filled one to correct it) and fills it in the page, like answering it in the app’s Apply panel. For a choice, the value must be one of the listed options. A free-text answer you draft is typed into the page as a draft: tell the user to read it before submitting. Ask the user for anything personal (sponsorship, salary, demographics); never guess it. Never saved for later applications: saved answers change only in the app. Passwords, sign-in codes and id numbers are refused.',
       inputSchema: {
         sessionId,
         question: z.string().min(1).max(32).describe('The question’s reference huntgry_apply_status shows ([question q…]); valid for the page and step it was listed on.'),
@@ -731,7 +731,7 @@ export function registerTools(server: McpServer, backend: McpBackend): void {
     'huntgry_apply_refill',
     {
       title: 'Fill the page again',
-      description: 'Fills the apply page again, like Fill again in the app: after the user moved to the next step of a multi-step site, signed in, or passed a check. Fields the user changed are left as they are.',
+      description: 'Fills the apply page again, exactly like Fill form / Fill again in the app (whatever page the tab shows): after the user moved to the next step of a multi-step site, signed in, or passed a check. Fields the user changed are left as they are; nothing is saved for later applications.',
       inputSchema: { sessionId },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
     },

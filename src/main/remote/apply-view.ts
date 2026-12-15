@@ -41,9 +41,9 @@ export interface ApplyFieldView {
   state: ApplyFieldState
   /** A fixed phrase for the outcome; never the value or the app's reason line. */
   note: string
-  /** `needs-answer` only: the opaque reference `huntgry_apply_answer` takes, valid for this page and step. */
+  /** A question Claude may answer (open, or filled: a correction): the opaque reference `huntgry_apply_answer` takes, valid for this page and step. */
   question?: string
-  /** `needs-answer` choices only: the options the page offers (page text, redacted, bounded). */
+  /** Choices with a reference only: the options the page offers (page text, redacted, bounded). */
   options?: string[]
   /** Options left out to keep the answer compact: read them with huntgry_apply_status { question }. */
   optionsOmitted?: number
@@ -136,10 +136,16 @@ function hostOf(url: string | undefined): string | null {
 
 const tidy = (s: string) => s.replace(/\s+/g, ' ').trim()
 
-/** Whether a report line is a question Claude may answer (and see the options of). */
-export function isOpenQuestion(f: FieldReport): boolean {
-  return !!f.fieldId && !!f.question && f.kind !== 'file' && !FILLED.includes(f.outcome) && !CREDENTIAL_LABEL.test(f.label)
+/**
+ * Whether Claude may answer a report line (and see the options of): any question the report lists, a filled one too
+ * (owner's decision, #195: forms are filled completely), never a file or a credential field.
+ */
+export function isAnswerable(f: FieldReport): boolean {
+  return !!f.fieldId && !!f.question && f.kind !== 'file' && !CREDENTIAL_LABEL.test(f.label)
 }
+
+const optionsOf = (f: FieldReport, terms: PrivateTerms) =>
+  CHOICE.includes(f.kind) && f.options?.length ? f.options.slice(0, MAX_OPTIONS).map((o) => cut(tidy(redact(o, terms.profile)), OPTION_CHARS)) : undefined
 
 /** One report line for Claude; `ref` names an open question opaquely. */
 export function projectField(f: FieldReport, terms: PrivateTerms, ref: (f: FieldReport) => string): ApplyFieldView {
@@ -156,6 +162,11 @@ export function projectField(f: FieldReport, terms: PrivateTerms, ref: (f: Field
       out.draft = true
       out.note = 'AI draft from the resume and job description; the user reads and edits it before submitting.'
     } else if (f.suggestedBy === 'model') out.note = 'AI answer from the profile; the user checks it.'
+    if (isAnswerable(f)) {
+      out.question = ref(f)
+      const options = optionsOf(f, terms)
+      if (options) out.options = options
+    }
     return out
   }
   out.label = pageLabel(all)
@@ -163,10 +174,11 @@ export function projectField(f: FieldReport, terms: PrivateTerms, ref: (f: Field
     out.note = 'A sign-in, password or id field; only the user types it.'
     return out
   }
-  if (isOpenQuestion(f)) {
+  if (isAnswerable(f)) {
     out.state = 'needs-answer'
     out.question = ref(f)
-    if (CHOICE.includes(f.kind) && f.options?.length) out.options = f.options.slice(0, MAX_OPTIONS).map((o) => cut(tidy(redact(o, terms.profile)), OPTION_CHARS))
+    const options = optionsOf(f, terms)
+    if (options) out.options = options
     out.note = f.suggestedBy === 'saved' || f.suggestedBy === 'model' ? 'Open question; Huntgry has a suggestion the user can confirm in the app.' : 'Open question.'
   }
   return out

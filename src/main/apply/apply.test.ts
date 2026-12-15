@@ -1991,19 +1991,17 @@ describe('application answers (#71)', () => {
         await vi.waitFor(async () => expect(Object.values((await readAnswers(ws)).questions)).toEqual(expect.arrayContaining([expect.objectContaining({ label: LABEL, value: 'Yes', source: 'user' })])))
       })
 
-      it('fills only a form on a trusted origin, and never over the site’s "submitted" page (the detection stays)', async () => {
+      it('refills with the Fill button’s own manual fill (owner’s decision), even on a page of another origin, saving nothing', async () => {
         const { deps } = answers({}, model().map)
         const { service, tab, id } = await mcpSession(deps, { aiAnswers: async () => false })
         tab.load(GO(1), 'https://evil.example.com/apply')
         await until(service, 'ready')
         const before = fills(tab)
-        await expect(service.fillForMcp(id)).rejects.toThrow('This page is not on the posting’s site, so Huntgry does not fill it for Claude.')
-        expect(fills(tab)).toBe(before)
-        tab.load(fixture('lever-thanks.html'), `${POSTING}/thanks`)
-        await until(service, 'submitted-detected')
-        await expect(service.fillForMcp(id)).rejects.toThrow(/"application submitted" page/)
-        expect(service.current()!.status).toBe('submitted-detected')
-        expect(fills(tab)).toBe(before)
+        const after = await service.fillForMcp(id)
+        expect(after).toMatchObject({ id, status: 'filled' })
+        expect(fills(tab)).toBeGreaterThan(before)
+        expect((tab.dom.window.document.querySelector('input[name="email"]') as HTMLInputElement).value).toBe(VALUES.email)
+        expect((await readAnswers(ws)).questions).toEqual({})
       })
 
       it('starts in the workspace it was given and opens nothing once another one is open', async () => {
@@ -2050,7 +2048,7 @@ describe('application answers (#71)', () => {
         expect(checked(tab)).toBeUndefined()
       })
 
-      it('answers an open question and resolves once the page shows it; a filled answer (an AI answer) is refused', async () => {
+      it('answers a question and resolves once the page shows it; a filled answer (an AI answer) can be corrected (owner’s decision); never remembered', async () => {
         const { map } = model()
         const { deps } = answers({}, map)
         const plain = await mcpSession(deps, { aiAnswers: async () => false })
@@ -2059,9 +2057,12 @@ describe('application answers (#71)', () => {
         expect(after.id).toBe(plain.id)
         expect(after.report!.fields.find((f) => f.label === LABEL)).toMatchObject({ outcome: 'filled' })
         expect(checked(plain.tab)).toBe('n')
+        // A filled answer is corrected in place; a choice must still be one of the options.
+        await expect(plain.service.answerForMcp(plain.id, open.fieldId!, 'Maybe')).rejects.toThrow('Pick one of the options the page offers.')
+        await plain.service.answerForMcp(plain.id, open.fieldId!, 'Yes')
+        expect(checked(plain.tab)).toBe('y')
         // Never remembered.
         expect((await readAnswers(ws)).questions).toEqual({})
-        await expect(plain.service.answerForMcp(plain.id, open.fieldId!, 'Yes')).rejects.toThrow('That question is answered on the page already; the user changes it there.')
       })
     })
   })

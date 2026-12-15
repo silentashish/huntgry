@@ -59,7 +59,7 @@ import type { ApplicationStatus } from '@shared/applications-types'
 import type { OpenOutcome, OpenTarget } from '@shared/mcp-types'
 import { JOB_ID_PATTERN } from '@shared/jobs-types'
 import type { ApplySession, FieldReport } from '@shared/apply-types'
-import { CREDENTIAL_LABEL, isOpenQuestion, projectApplySession, type ApplySessionView, type ApplySnapshot } from './apply-view'
+import { CREDENTIAL_LABEL, isAnswerable, projectApplySession, type ApplySessionView, type ApplySnapshot } from './apply-view'
 
 /**
  * The remote gateway (ADR-0001, "One command round trip", "Commit order on the desktop"):
@@ -277,7 +277,7 @@ const NO_APPLY_SESSION = 'This apply session has ended. Check huntgry_apply_stat
 const OTHER_WORKSPACE_SESSION = 'This apply session belongs to another workspace; nothing was done. Finish it in the app.'
 const NO_APPLICATION = 'This job has no tailored application yet. Tailor it first (huntgry_tailor_job), approve the result, then start Apply.'
 const CREDENTIAL_FIELD = 'Huntgry never types a password, sign-in code or id number for Claude. The user types it in the page.'
-const NO_SUCH_QUESTION = 'That question is no longer open on this page. Check huntgry_apply_status for the questions open now.'
+const NO_SUCH_QUESTION = 'That question is no longer on this page. Check huntgry_apply_status for the questions it lists now.'
 const APPLY_FAILED = 'Huntgry could not do this on the page. The user checks the Apply panel in Huntgry.'
 const OTHER_WORKSPACE_TITLE = 'the application open in another workspace'
 /** Apply writes by a local caller (#195): one start every 10 s, one fill or answer every 2 s per session, 30 actions a minute. */
@@ -1025,9 +1025,13 @@ export class Gateway {
     return projectApplySession(snapshot.session, { terms: snapshot.terms, ref: (f) => this.questionRef(snapshot.session, f), ...(only !== undefined ? { only } : {}) })
   }
 
-  /** The open question `ref` names in the session as it is now (the page and step it was listed on), or the refusal. */
+  /**
+   * The question `ref` names in the session as it is now (the page and step it was listed on), or the refusal. Any
+   * question the report lists, a filled one too (owner's decision: forms are filled completely); never a file or a
+   * credential field.
+   */
   private openQuestion(session: ApplySession, ref: string, value: string): FieldReport {
-    const field = session.report?.fields.find((f) => isOpenQuestion(f) && this.questionRef(session, f) === ref)
+    const field = session.report?.fields.find((f) => isAnswerable(f) && this.questionRef(session, f) === ref)
     if (!field) {
       const any = session.report?.fields.find((f) => f.fieldId && this.questionRef(session, f) === ref)
       throw new ProtocolError('invalid', any && CREDENTIAL_LABEL.test(any.label) ? CREDENTIAL_FIELD : NO_SUCH_QUESTION)

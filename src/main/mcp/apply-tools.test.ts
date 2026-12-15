@@ -156,14 +156,14 @@ describe('the Apply tools', () => {
     expect(text(r)).toContain('Greenhouse · boards.example.com · status filled')
     expect(text(r)).toMatch(/\d\. Are you authorized to work in the US\? \[question q[0-9a-f]{12}\] \(required\)\n {3}options: Yes \| No/)
     expect(text(r)).toMatch(/Veteran status \[question q[0-9a-f]{12}\] \(sensitive: only the user’s own answer\)/)
-    expect(text(r)).toContain('Why do you want to work here? (required, AI draft)')
+    expect(text(r)).toMatch(/Why do you want to work here\? \[question q[0-9a-f]{12}\] \(required, AI draft\)/)
     expect(text(r)).toContain('Create a password (required) — A sign-in, password or id field; only the user types it.')
     expect(text(r)).toContain('never submits')
     // One question with all its options.
     const ref = await questionRef('Veteran status')
     const one = await call('huntgry_apply_status', { question: ref })
     expect(view(one).fields).toEqual([expect.objectContaining({ label: 'Veteran status', options: ['I am a protected veteran', 'I am not a protected veteran', 'I decline'] })])
-    expect(text(await call('huntgry_apply_status', { question: 'q000000000000' }))).toMatch(/no longer open/)
+    expect(text(await call('huntgry_apply_status', { question: 'q000000000000' }))).toMatch(/no longer on this page/)
   })
 
   it('huntgry_apply_status hands over on a sign-in wall', async () => {
@@ -187,23 +187,36 @@ describe('the Apply tools', () => {
     expect(JSON.stringify(answer)).not.toMatch(/"Yes"|f-auth/)
   })
 
-  it('huntgry_apply_answer: a choice must be one of the options; a password, a filled field or a stale reference is refused before the service', async () => {
+  it('huntgry_apply_answer: a choice must be one of the options; a password (never listed) or a stale reference is refused before the service; a filled question can be corrected (owner’s decision)', async () => {
     const id = await started()
     const auth = await questionRef('Are you authorized')
     const wrong = await call('huntgry_apply_answer', { sessionId: id, question: auth, value: 'Maybe' })
     expect(wrong.isError).toBe(true)
     expect(text(wrong)).toBe('Pick one of the options the page offers.')
-    // Not listed as a question: the password field, and the filled ones, have no reference to pass.
+    // Not listed as a question: the password field has no reference, and a page's field id is not one.
+    const listed = view(await call('huntgry_apply_status')).fields
+    expect(listed.find((f) => f.label === 'Create a password')!.question).toBeUndefined()
     for (const bad of ['q000000000000', 'f-pass', 'f-gender']) {
       const r = await call('huntgry_apply_answer', { sessionId: id, question: bad, value: 'hunter3' })
       expect(r.isError, bad).toBe(true)
-      expect(text(r), bad).toMatch(/no longer open on this page/)
+      expect(text(r), bad).toMatch(/no longer on this page/)
     }
     // A reference from before the page moved to another step does not resolve on the new step.
     d.apply.session = { ...d.apply.session!, report: { ...d.apply.session!.report!, stepTitle: 'Step 2' } }
     const stale = await call('huntgry_apply_answer', { sessionId: id, question: auth, value: 'Yes' })
-    expect(text(stale)).toMatch(/no longer open on this page/)
+    expect(text(stale)).toMatch(/no longer on this page/)
     expect(serviceCalls()).toEqual(['apply.start'])
+    // A filled question (an AI answer from the profile) can be corrected by its reference, within its options.
+    later()
+    const gender = listed.find((f) => f.label === 'Gender')!
+    expect(gender).toMatchObject({ state: 'filled', question: expect.stringMatching(/^q[0-9a-f]{12}$/) })
+    d.apply.session = { ...d.apply.session!, report: { ...d.apply.session!.report!, stepTitle: null } }
+    d.apply.session.report!.fields = d.apply.session.report!.fields.map((f) => (f.fieldId === 'f-gender' ? { ...f, options: ['Male', 'Female', 'Decline'] } : f))
+    const fresh = view(await call('huntgry_apply_status')).fields.find((f) => f.label === 'Gender')!
+    expect(text(await call('huntgry_apply_answer', { sessionId: id, question: fresh.question!, value: 'Other' }))).toBe('Pick one of the options the page offers.')
+    const corrected = await call('huntgry_apply_answer', { sessionId: id, question: fresh.question!, value: 'Decline' })
+    expect(corrected.isError, text(corrected)).toBeFalsy()
+    expect(d.apply.calls.at(-1)).toEqual({ name: 'apply.answer', args: [id, 'f-gender', 'Decline'] })
   })
 
   it('huntgry_apply_answer resolves the question again after the write-ahead entry: a step change meanwhile writes nothing', async () => {
@@ -217,7 +230,7 @@ describe('the Apply tools', () => {
       return start(entry)
     })
     const r = await call('huntgry_apply_answer', { sessionId: id, question: auth, value: 'Yes' })
-    expect(text(r)).toMatch(/no longer open on this page/)
+    expect(text(r)).toMatch(/no longer on this page/)
     expect(serviceCalls()).toEqual(['apply.start'])
     expect((await d.auditLines()).filter((l) => l.name === 'apply.answer').map((l) => (l.started ? 'started' : l.ok))).toEqual(['started', false])
   })

@@ -647,38 +647,15 @@ export class ApplyService {
   }
 
   /**
-   * Claude's Fill again over MCP (#195). Not the desktop button's override: the page is scanned first and filled only
-   * when it is a form on a trusted origin (the posting's site, where its redirects landed, or an embed Huntgry
-   * opened), never on the site's "submitted" page (and that detection is kept), never on a step that is the user's.
-   * Learned answers stay in the session. Resolves with this session, or refuses when it ended or was replaced
-   * meanwhile, or when the fill failed.
+   * Claude's Fill again over MCP (#195). By the owner's decision it is the desktop Fill button's own manual fill
+   * (`fillPage({ user: true })`), so a form is filled completely wherever the user has taken the tab. What differs
+   * from the button: learned answers stay in the session (nothing is saved as a side effect), it resolves with this
+   * session or refuses when it ended or was replaced meanwhile, and a failed fill is a refusal.
    */
   async fillForMcp(sessionId: string): Promise<ApplySession> {
     const ctx = this.require(sessionId)
     ctx.persist = false
-    const seq = ctx.loadSeq
-    if (ctx.confirmedSeq === seq || this.session?.status === 'submitted-detected') throw new ApplyRefusal(SUBMITTED_FOR_MCP)
-    let scan: PageScan
-    try {
-      scan = parsePageScan(await this.request(ctx, AUTOFILL_CHANNELS.detect, {}))
-    } catch {
-      this.sessionFor(ctx, sessionId)
-      throw new ApplyRefusal('The page did not answer. The user checks it in Huntgry’s browser; then try again.')
-    }
-    this.sessionFor(ctx, sessionId)
-    if (ctx.loadSeq !== seq) throw new ApplyRefusal('The page changed while Huntgry looked at it. Try again in a moment.')
-    if (scan.confirmation) {
-      this.confirmed(ctx, seq)
-      throw new ApplyRefusal(SUBMITTED_FOR_MCP)
-    }
-    if (!isTrustedApplyPage(scan.url, [...ctx.trusted])) {
-      throw new ApplyRefusal('This page is not on the posting’s site, so Huntgry does not fill it for Claude. If it is the application form, the user presses Fill form in the app.')
-    }
-    if (scan.step !== 'form') {
-      this.update({ status: 'waiting', report: null, step: stepOf(scan), message: stepMessage(scan.ats, scan.step, scan.stepTitle) })
-      return this.sessionFor(ctx, sessionId)
-    }
-    await this.fillPage(ctx, { persist: false })
+    await this.fillPage(ctx, { user: true, persist: false })
     const session = this.sessionFor(ctx, sessionId)
     if (session.status === 'error') throw new ApplyRefusal('Filling failed. The user checks the page in Huntgry’s browser.')
     return session
@@ -1212,20 +1189,20 @@ export class ApplyService {
   }
 
   /**
-   * Claude's answer over MCP (#195): an open question of the current report only (never a field that is filled, so
-   * an AI answer or the user's own is not overwritten), never remembered, learned answers kept in the session.
-   * Resolves with this session once the page shows the answer; refuses when it ended or was replaced meanwhile, or
-   * when the page did not take it.
+   * Claude's answer over MCP (#195): like an answer in the panel, any question the report lists (by the owner's
+   * decision, a filled one too, so a form is filled completely; a correction of an AI answer replaces it), but never
+   * remembered and with learned answers kept in the session. Resolves with this session once the page shows the
+   * answer; refuses when it ended or was replaced meanwhile, or when the page did not take it.
    */
   async answerForMcp(sessionId: string, fieldId: string, value: string): Promise<ApplySession> {
     const ctx = this.require(sessionId)
     ctx.persist = false
     const field = this.session?.report?.fields.find((f) => f.fieldId === fieldId)
-    if (field && ['filled', 'kept', 'uploaded'].includes(field.outcome)) throw new ApplyRefusal('That question is answered on the page already; the user changes it there.')
     await this.answerIn(ctx, fieldId, value, { remember: false, persist: false })
     const session = this.sessionFor(ctx, sessionId)
+    // The page must show this answer (a field the person changed since keeps their value: that is not a success).
     const after = session.report?.fields.find((f) => f.question === field?.question && f.fieldId === fieldId)
-    if (!after || !['filled', 'kept'].includes(after.outcome)) {
+    if (!after || !['filled', 'kept'].includes(after.outcome) || !sameAnswer(after.value, value)) {
       throw new ApplyRefusal('The page did not keep the answer; the question is still open. The user checks it in Huntgry’s browser.')
     }
     return session
@@ -1244,10 +1221,11 @@ export class ApplyService {
       ctx.answers = (await this.deps.answers.load(ctx.workspace).catch(() => null)) ?? ctx.answers
     }
     if (this.ctx !== ctx) throw new ApplyRefusal(ENDED)
+    // A correction of an AI answer (#136), or of an answer given earlier this session (#195), replaces what Huntgry
+    // wrote, never what the person typed since (the page keeps a value that differs from `replace`).
+    if (field.outcome === 'filled' && field.value && (field.suggestedBy === 'model' || ctx.once[field.question] === field.value)) ctx.replace[field.question] = field.value
     // This page takes the exact option the user picked (a saved fact may match several of its options).
     ctx.once[field.question] = answer
-    // A correction of an AI answer (#136) replaces what Huntgry wrote, never what the person typed since.
-    if (field.outcome === 'filled' && field.suggestedBy === 'model' && field.value) ctx.replace[field.question] = field.value
     await this.refill(ctx, persist)
   }
 
@@ -1468,7 +1446,11 @@ function unhandled(ctx: Context, scan: PageScan): boolean {
 const BUSY = 'The site is still working on this step (for example, reading your resume). Huntgry fills it once it is done.'
 
 /** What the user does on a step that is theirs. Huntgry never presses the site's buttons. */
-const SUBMITTED_FOR_MCP = 'The site shows its "application submitted" page. Nothing is left to fill; the user checks it in Huntgry.'
+/** The page shows `answer` (report values are cut at 200 characters; case and outer spaces aside). */
+function sameAnswer(shown: string | undefined, answer: string): boolean {
+  const norm = (v: string) => v.trim().toLowerCase().slice(0, 200)
+  return shown !== undefined && norm(shown) === norm(answer)
+}
 
 function stepMessage(ats: ApplyAts, step: AdapterStep, title: string | null): string {
   const workday = ats === 'workday'

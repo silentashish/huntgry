@@ -70,8 +70,10 @@ describe('projectApplySession', () => {
     expect(by['Are you authorized to work in the US?']).toEqual(expect.objectContaining({ state: 'needs-answer', question: ref({ fieldId: 'f-auth' } as FieldReport), options: ['Yes', 'No'], required: true }))
     expect(by['Veteran status']).toMatchObject({ state: 'needs-answer', sensitive: true, options: ['I am a protected veteran', 'I am not a protected veteran', 'I decline'] })
     expect(by['Cover letter']).toMatchObject({ state: 'skipped' })
-    // Filled lines carry no reference: only open questions can be answered.
-    expect(by['Gender'].question).toBeUndefined()
+    // Owner's decision: a filled question can be answered too (a correction), so it carries a reference and its options.
+    expect(by['Gender']).toMatchObject({ state: 'filled', question: ref({ fieldId: 'f-gender' } as FieldReport) })
+    // A field the app filled from the profile (no question) carries none.
+    expect(by['Email'].question).toBeUndefined()
     expect(view.counts).toEqual({ filled: 8, needsAnswer: 4, skipped: 2, requiredOpen: 3 })
     expect(view.hasSubmitButton).toBe(true)
     expect(view.handover).toBeNull()
