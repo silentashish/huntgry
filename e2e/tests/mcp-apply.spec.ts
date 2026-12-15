@@ -47,7 +47,7 @@ const withMcp: Preparer = {
   }
 }
 
-type Field = { label: string; state: string; fieldId?: string; options?: string[]; kind: string }
+type Field = { label: string; state: string; question?: string; options?: string[]; kind: string }
 type View = { sessionId: string; status: string; fields: Field[] }
 
 const text = (r: unknown): string => ((r as CallToolResult).content[0] as { text: string }).text
@@ -95,40 +95,48 @@ test('Claude starts Apply on a mock Lever form: the page is filled, Claude sees 
     for (const value of PROFILE_VALUES) expect(shown, value).not.toContain(value)
     let v = view(status)
     expect(v.status).toBe('filled')
-    expect(v.fields.find((f) => f.label.startsWith('Email'))).toMatchObject({ state: 'filled' })
+    expect(v.fields.find((f) => f.label === 'Email')).toMatchObject({ state: 'filled' })
     expect(text(status)).toContain('never submits')
-    const interest = v.fields.find((f) => f.label.startsWith('What interests you about this role?'))!
-    expect(interest).toMatchObject({ state: 'needs-answer', kind: 'textarea' })
+    // Open questions carry an opaque reference, never the page's own field name.
+    expect(shown).not.toMatch(/cards\[|eeo\[|fieldId/)
+    const interest = v.fields.find((f) => f.label === 'What interests you about this role?')!
+    expect(interest).toMatchObject({ state: 'needs-answer', kind: 'textarea', question: expect.stringMatching(/^q[0-9a-f]{12}$/) })
+    // The sponsorship question is a choice Huntgry leaves open here (no saved answer, AI answers off).
+    const sponsorship = v.fields.find((f) => f.label === 'Will you require visa sponsorship?')!
+    expect(sponsorship).toMatchObject({ state: 'needs-answer', kind: 'radio', options: ['Yes', 'No'] })
+    const SPONSOR = 'input[name="cards[00000000-0000-4000-8000-0000000000c1][field1]"]'
+    const checkedSponsor = () => evaluateInTab<string | null>(app.electronApp, '/lever/', `document.querySelector('${SPONSOR}:checked')?.value ?? null`)
 
     // Claude answers the open question; the page gets the text, the panel follows.
-    const answer = await client.callTool({ name: 'huntgry_apply_answer', arguments: { sessionId: v.sessionId, fieldId: interest.fieldId!, value: 'Building reliable developer tools.' } })
+    const answer = await client.callTool({ name: 'huntgry_apply_answer', arguments: { sessionId: v.sessionId, question: interest.question!, value: 'Building reliable developer tools.' } })
     expect(answer.isError, text(answer)).toBeFalsy()
     await expect
       .poll(() => evaluateInTab<string>(app.electronApp, '/lever/', 'document.querySelector(\'textarea[name="cards[00000000-0000-4000-8000-0000000000c1][field0]"]\').value'))
       .toBe('Building reliable developer tools.')
 
-    // A choice must be one of the page's options (the app's own message).
+    // A choice must be one of the page's options: refused with the app's message, the page untouched.
+    await new Promise((r) => setTimeout(r, 2_100))
     status = await client.callTool({ name: 'huntgry_apply_status', arguments: {} })
     v = view(status)
-    const sponsorship = v.fields.find((f) => f.label.startsWith('Will you require visa sponsorship?'))
-    if (sponsorship?.state === 'needs-answer') {
-      expect(sponsorship.options).toEqual(['Yes', 'No'])
-      await new Promise((r) => setTimeout(r, 2_100))
-      const wrong = await client.callTool({ name: 'huntgry_apply_answer', arguments: { sessionId: v.sessionId, fieldId: sponsorship.fieldId!, value: 'Maybe' } })
-      expect(text(wrong)).toBe('Pick one of the options the page offers.')
-    }
+    const open = v.fields.find((f) => f.label === 'Will you require visa sponsorship?')!
+    expect(open).toMatchObject({ state: 'needs-answer', options: ['Yes', 'No'] })
+    const wrong = await client.callTool({ name: 'huntgry_apply_answer', arguments: { sessionId: v.sessionId, question: open.question!, value: 'Maybe' } })
+    expect(wrong.isError).toBe(true)
+    expect(text(wrong)).toBe('Pick one of the options the page offers.')
+    expect(await checkedSponsor()).toBeNull()
 
     // Audited as Claude (MCP); the answer's text is not in the log.
     const audit = (await readFile(join(app.workspace!, '.huntgry', 'remote-audit.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>)
     const applyLines = audit.filter((l) => String(l.name).startsWith('apply.'))
-    expect(applyLines.slice(0, 5).map((l) => [l.deviceId, l.name, l.started ? 'started' : l.ok])).toEqual([
+    expect(applyLines.map((l) => [l.deviceId, l.name, l.started ? 'started' : l.ok])).toEqual([
       ['claude-mcp', 'apply.start', false],
       ['claude-mcp', 'apply.start', 'started'],
       ['claude-mcp', 'apply.start', true],
       ['claude-mcp', 'apply.answer', 'started'],
-      ['claude-mcp', 'apply.answer', true]
+      ['claude-mcp', 'apply.answer', true],
+      ['claude-mcp', 'apply.answer', false]
     ])
-    expect(JSON.stringify(audit)).not.toContain('Building reliable developer tools.')
+    expect(JSON.stringify(audit)).not.toMatch(/Building reliable developer tools\.|Maybe|cards\[/)
 
     // End the session: the tab stays, nothing was ever submitted.
     const cancel = await client.callTool({ name: 'huntgry_apply_cancel', arguments: { sessionId: v.sessionId } })
